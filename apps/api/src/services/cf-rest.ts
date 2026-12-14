@@ -651,22 +651,6 @@ export async function getCustomWafRules(
   });
 }
 
-// ─── Rate Limits ──────────────────────────────────────────────────────────────
-
-export interface CfRateLimit {
-  id: string;
-  description?: string;
-  threshold: number;
-  period: number;
-  action: { mode: string };
-  match: { request: { url_pattern: string } };
-  disabled?: boolean;
-}
-
-export async function getRateLimits(token: string, zoneId: string) {
-  return cfGet<CfRateLimit[]>(token, `/zones/${zoneId}/rate_limits?per_page=100`);
-}
-
 // ─── Cache Settings ───────────────────────────────────────────────────────────
 
 export async function getCacheLevel(token: string, zoneId: string) {
@@ -953,12 +937,9 @@ export async function getLeakedCredentialCheckStatus(
   token: string,
   zoneId: string
 ): Promise<LeakedCredentialCheckStatus | null> {
-  try {
-    const res = await cfGet<LeakedCredentialCheckStatus>(token, `/zones/${zoneId}/leaked-credential-checks`);
-    return res.ok ? (res.data ?? null) : null;
-  } catch {
-    return null;
-  }
+  const res = await cfGet<LeakedCredentialCheckStatus>(token, `/zones/${zoneId}/leaked-credential-checks`);
+  if (!res.ok) throw new Error(`Leaked Credential Check status: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return res.data ?? null;
 }
 
 export interface LeakedCredentialDetection {
@@ -971,12 +952,9 @@ export async function getLeakedCredentialCheckDetections(
   token: string,
   zoneId: string
 ): Promise<LeakedCredentialDetection[]> {
-  try {
-    const res = await cfGet<LeakedCredentialDetection[]>(token, `/zones/${zoneId}/leaked-credential-checks/detections`);
-    return res.ok && Array.isArray(res.data) ? res.data : [];
-  } catch {
-    return [];
-  }
+  const res = await cfGet<LeakedCredentialDetection[]>(token, `/zones/${zoneId}/leaked-credential-checks/detections`);
+  if (!res.ok) throw new Error(`Leaked Credential Check detections: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return Array.isArray(res.data) ? res.data : [];
 }
 
 // ─── Malicious Uploads (Content Scanning) ─────────────────────────────────────
@@ -990,12 +968,9 @@ export async function getContentScanningStatus(
   token: string,
   zoneId: string
 ): Promise<ContentScanningStatus | null> {
-  try {
-    const res = await cfGet<ContentScanningStatus>(token, `/zones/${zoneId}/content-upload-scan/settings`);
-    return res.ok ? (res.data ?? null) : null;
-  } catch {
-    return null;
-  }
+  const res = await cfGet<ContentScanningStatus>(token, `/zones/${zoneId}/content-upload-scan/settings`);
+  if (!res.ok) throw new Error(`Content Scanning status: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return res.data ?? null;
 }
 
 // ─── AI Security for Apps (PII / unsafe-topic / prompt-injection detection) ──
@@ -1008,12 +983,9 @@ export async function getAiSecurityStatus(
   token: string,
   zoneId: string
 ): Promise<AiSecurityStatus | null> {
-  try {
-    const res = await cfGet<AiSecurityStatus>(token, `/zones/${zoneId}/ai-security/settings`);
-    return res.ok ? (res.data ?? null) : null;
-  } catch {
-    return null;
-  }
+  const res = await cfGet<AiSecurityStatus>(token, `/zones/${zoneId}/ai-security/settings`);
+  if (!res.ok) throw new Error(`AI Security status: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return res.data ?? null;
 }
 
 /** https://developers.cloudflare.com/waf/detections/ai-security-for-apps/get-started/ */
@@ -1026,12 +998,9 @@ export async function getAiSecurityCustomTopics(
   token: string,
   zoneId: string
 ): Promise<AiSecurityCustomTopic[]> {
-  try {
-    const res = await cfGet<{ topics?: AiSecurityCustomTopic[] }>(token, `/zones/${zoneId}/ai-security/custom-topics`);
-    return res.ok && Array.isArray(res.data?.topics) ? res.data!.topics! : [];
-  } catch {
-    return [];
-  }
+  const res = await cfGet<{ topics?: AiSecurityCustomTopic[] }>(token, `/zones/${zoneId}/ai-security/custom-topics`);
+  if (!res.ok) throw new Error(`AI Security custom topics: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return Array.isArray(res.data?.topics) ? res.data!.topics! : [];
 }
 
 /**
@@ -1065,15 +1034,12 @@ export async function getApiShieldSchemas(
   token: string,
   zoneId: string
 ): Promise<ApiSchemaInfo[]> {
-  try {
-    const res = await cfGet<ApiSchemaInfo[]>(
-      token,
-      `/zones/${zoneId}/schema_validation/schemas?validation_enabled=true`
-    );
-    return res.ok && Array.isArray(res.data) ? res.data : [];
-  } catch {
-    return [];
-  }
+  const res = await cfGet<ApiSchemaInfo[]>(
+    token,
+    `/zones/${zoneId}/schema_validation/schemas?validation_enabled=true`
+  );
+  if (!res.ok) throw new Error(`API Shield schemas: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return Array.isArray(res.data) ? res.data : [];
 }
 
 // ─── API Shield — JWT Validation configurations ───────────────────────────────
@@ -1098,15 +1064,12 @@ export async function getApiShieldJwtConfigs(
   token: string,
   zoneId: string
 ): Promise<ApiJwtConfig[]> {
-  try {
-    const res = await cfGet<ApiJwtConfig[]>(
-      token,
-      `/zones/${zoneId}/token_validation/config`
-    );
-    return res.ok && Array.isArray(res.data) ? res.data : [];
-  } catch {
-    return [];
-  }
+  const res = await cfGet<ApiJwtConfig[]>(
+    token,
+    `/zones/${zoneId}/token_validation/config`
+  );
+  if (!res.ok) throw new Error(`API Shield JWT validation configs: ${res.error ?? "unknown error"} (HTTP ${res.status})`);
+  return Array.isArray(res.data) ? res.data : [];
 }
 
 // ─── Cipher Suites ────────────────────────────────────────────────────────────
@@ -1454,7 +1417,6 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
     secLevel,
     botMgmt,
     rulesets,
-    rateLimits,
     cacheLevel,
     browserCacheTtl,
     apiShield,
@@ -1472,7 +1434,6 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
     getSecurityLevel(token, zoneId),
     getBotManagementConfig(token, zoneId),
     getRulesets(token, zoneId),
-    getRateLimits(token, zoneId),
     getCacheLevel(token, zoneId),
     getBrowserCacheTtl(token, zoneId),
     getApiShieldConfig(token, zoneId),
@@ -1486,6 +1447,11 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
     r.status === "fulfilled" && r.value.ok ? r.value.data : null;
   const failed = <T>(r: PromiseSettledResult<RestResult<T>>) =>
     r.status === "rejected" || !r.value.ok;
+  const errReason = <T>(r: PromiseSettledResult<RestResult<T>>): string | null => {
+    if (r.status === "rejected") return r.reason instanceof Error ? r.reason.message : String(r.reason);
+    if (!r.value.ok) return `${r.value.error ?? "Request failed"}${r.value.status ? ` (HTTP ${r.value.status})` : ""}`;
+    return null;
+  };
 
   // Fetch custom rule names separately (requires 2 REST calls — list + detail)
   const wafRuleNames = await getCustomFirewallRuleNames(token, zoneId).catch(() => new Map<string, string>());
@@ -1503,8 +1469,6 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
     secLevel: unwrap(secLevel),
     botMgmt: unwrap(botMgmt),
     rulesets: unwrap(rulesets) ?? [],
-    rateLimits: unwrap(rateLimits) ?? [],
-    rateLimitRulesUnavailable: failed(rateLimits),
     cacheLevel: unwrap(cacheLevel),
     browserCacheTtl: unwrap(browserCacheTtl),
     apiShield: unwrap(apiShield),
@@ -1518,6 +1482,26 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
     pageShieldScripts: (Array.isArray(unwrap(pageShieldScripts))
       ? unwrap(pageShieldScripts)
       : []) as PageShieldScript[],
+    configErrors: Object.fromEntries(
+      ([
+        ["zoneInfo", errReason(zone)],
+        ["certificates", errReason(certs)],
+        ["tlsMinVersion", errReason(tlsMin)],
+        ["tls13", errReason(tls13)],
+        ["alwaysHttps", errReason(alwaysHttps)],
+        ["sslMode", errReason(ssl)],
+        ["securityLevel", errReason(secLevel)],
+        ["botManagementConfig", errReason(botMgmt)],
+        ["wafManagedRules", errReason(rulesets)],
+        ["cacheLevel", errReason(cacheLevel)],
+        ["browserCacheTtl", errReason(browserCacheTtl)],
+        ["apiShieldConfig", errReason(apiShield)],
+        ["cipherSuites", errReason(ciphers)],
+        ["zoneSettings", errReason(allSettings)],
+        ["pageShieldStatus", errReason(pageShieldStatus)],
+        ["pageShieldScripts", errReason(pageShieldScripts)],
+      ] as Array<[string, string | null]>).filter((entry): entry is [string, string] => Boolean(entry[1]))
+    ) as Record<string, string>,
   };
 }
 

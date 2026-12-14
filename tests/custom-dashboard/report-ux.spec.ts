@@ -168,15 +168,32 @@ test("the PQC donut is drawn fully inside its chart area, clear of the legend", 
   const errors = await openReport(page, data);
   const panel = page.getByTestId("pqc-panel");
   await panel.scrollIntoViewIfNeeded();
-  const geometry = await panel.evaluate((el) => {
+  const geometry = (panel: ReturnType<Page["getByTestId"]>) => panel.evaluate((el) => {
     const surface = el.querySelector("svg.recharts-surface")!.getBoundingClientRect();
     const ring = el.querySelector("path.recharts-sector")!.getBoundingClientRect();
-    const legend = el.querySelector(".recharts-legend-wrapper")!.getBoundingClientRect();
+    const legend = el.querySelector('[aria-label="Chart legend"]')!.getBoundingClientRect();
     return { surfaceTop: surface.top, surfaceLeft: surface.left, surfaceRight: surface.right, ringTop: ring.top, ringBottom: ring.bottom, ringLeft: ring.left, ringRight: ring.right, legendTop: legend.top };
   });
-  expect(geometry.ringTop).toBeGreaterThanOrEqual(geometry.surfaceTop);
-  expect(geometry.ringLeft).toBeGreaterThanOrEqual(geometry.surfaceLeft);
-  expect(geometry.ringRight).toBeLessThanOrEqual(geometry.surfaceRight);
-  expect(geometry.ringBottom).toBeLessThanOrEqual(geometry.legendTop);
+  const assertFits = async (chart: typeof panel) => {
+    const bounds = await geometry(chart);
+    expect(bounds.ringTop).toBeGreaterThanOrEqual(bounds.surfaceTop);
+    expect(bounds.ringLeft).toBeGreaterThanOrEqual(bounds.surfaceLeft);
+    expect(bounds.ringRight).toBeLessThanOrEqual(bounds.surfaceRight);
+    expect(bounds.ringBottom).toBeLessThanOrEqual(bounds.legendTop);
+  };
+  await assertFits(panel);
+  await page.setViewportSize({ width: 375, height: 850 });
+  await assertFits(panel);
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: /Save to HTML/ }).click();
+  const offline = await page.context().newPage();
+  await offline.setViewportSize({ width: 1440, height: 1000 });
+  await offline.setContent(readFileSync((await (await download).path())!, "utf8"));
+  const exportedPanel = offline.getByTestId("pqc-panel");
+  await assertFits(exportedPanel);
+  await offline.emulateMedia({ media: "print" });
+  await assertFits(exportedPanel);
+  await offline.close();
   expect(errors).toEqual([]);
 });

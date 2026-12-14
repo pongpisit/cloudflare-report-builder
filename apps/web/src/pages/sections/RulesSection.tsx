@@ -318,7 +318,7 @@ export default function RulesSection({ data }: Props) {
     <SectionHeader
       icon={<ShieldCheck size={20} />}
       title="Security Rules"
-      subtitle="Custom firewall, rate limiting and bot rules configured on this zone — expressions included"
+      subtitle="Zone-level custom firewall, rate limiting and bot rules — account-level rulesets are not included"
       printBreak
     />
   );

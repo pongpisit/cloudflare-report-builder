@@ -19,8 +19,9 @@ interface Props {
   showPct?: boolean;
   /** "right" (default, vertical legend) or "bottom" (horizontal, wraps) —
    *  use "bottom" when legend labels are long enough to overlap/crowd the
-   *  chart in a vertical-right layout. */
-  legendPosition?: "right" | "bottom";
+   *  chart in a vertical-right layout. "below" keeps the legend in normal
+   *  document flow, outside the SVG, for responsive and print exports. */
+  legendPosition?: "right" | "bottom" | "below";
 }
 
 // Cloudflare-themed default palette
@@ -90,14 +91,16 @@ export default function PieBreakdownChart({
   }));
 
   const isBottom = legendPosition === "bottom";
+  const isBelow = legendPosition === "below";
+  const fitPlot = isBottom || isBelow;
   // Bottom legend needs room below the pie; right legend needs room beside it.
   const chartHeight = isBottom ? height + Math.ceil(enriched.length / 2) * 20 : height;
   // With a bottom legend the plot area is whatever is left after the legend wraps,
   // which depends on label length and card width. Fixed pixel radii overflowed that
   // area and clipped the donut's top, so size the rings relative to the plot area.
   const OUTER_PCT = 90;
-  const outerRadius = isBottom ? `${OUTER_PCT}%` : innerRadius + 55;
-  const pieInnerRadius = isBottom ? `${Math.round((innerRadius / (innerRadius + 55)) * OUTER_PCT)}%` : innerRadius;
+  const outerRadius = fitPlot ? `${OUTER_PCT}%` : innerRadius + 55;
+  const pieInnerRadius = fitPlot ? `${Math.round((innerRadius / (innerRadius + 55)) * OUTER_PCT)}%` : innerRadius;
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5">
@@ -106,7 +109,7 @@ export default function PieBreakdownChart({
         {subtitle && <p className="text-xs text-cf-gray-500 mt-0.5">{subtitle}</p>}
       </div>
       <ResponsiveContainer width="100%" height={chartHeight}>
-        <PieChart margin={isBottom ? { top: 8, right: 8, bottom: 8, left: 8 } : undefined}>
+        <PieChart margin={fitPlot ? { top: 8, right: 8, bottom: 8, left: 8 } : undefined}>
           <Pie
             data={enriched}
             cx="50%"
@@ -123,7 +126,7 @@ export default function PieBreakdownChart({
             ))}
           </Pie>
           <Tooltip content={<CustomTooltip />} />
-          <Legend
+          {!isBelow && <Legend
             layout={isBottom ? "horizontal" : "vertical"}
             align={isBottom ? "center" : "right"}
             verticalAlign={isBottom ? "bottom" : "middle"}
@@ -132,9 +135,19 @@ export default function PieBreakdownChart({
             wrapperStyle={isBottom
               ? { fontSize: "11px", paddingTop: "12px", lineHeight: "18px" }
               : { fontSize: "11px" }}
-          />
+          />}
         </PieChart>
       </ResponsiveContainer>
+      {isBelow && (
+        <ul aria-label="Chart legend" className="mt-2 flex flex-wrap justify-center gap-x-3 gap-y-1 text-[11px] leading-relaxed text-cf-gray-700">
+          {enriched.map(({ name }, i) => (
+            <li key={i} className="flex min-w-0 max-w-full items-baseline gap-1">
+              <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full" style={{ backgroundColor: colors[i % colors.length] }} />
+              <span className="min-w-0 break-words">{name}</span>
+            </li>
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

@@ -8,7 +8,7 @@
 import type { Context } from "hono";
 import type { Env, ReportRangeMode } from "../types";
 import { rateLimitCoverage } from "../../../../shared/rate-limiting";
-import { fetchAppSecConfig, fetchEmailSecurity, fetchDnsRecordsEnriched, getCustomWafRules, type CfCertPack, type CfRuleset, type CfRateLimit } from "../services/cf-rest";
+import { fetchAppSecConfig, fetchEmailSecurity, fetchDnsRecordsEnriched, getCustomWafRules, type CfCertPack, type CfRuleset } from "../services/cf-rest";
 import {
   last30Days,
   lastCalendarMonth, lastPeriodRange,
@@ -196,17 +196,6 @@ function transformCerts(certPacks: CfCertPack[]): CertificateInfo[] {
   });
 }
 
-function transformRateLimits(rules: CfRateLimit[]): RateLimitRule[] {
-  return rules.map((r) => ({
-    id: r.id,
-    description: r.description ?? "",
-    threshold: r.threshold,
-    period: r.period,
-    action: r.action?.mode ?? "unknown",
-    enabled: !r.disabled,
-  }));
-}
-
 function extractWafManagedRules(rulesets: CfRuleset[]): WafManagedRule[] {
   // The GET /zones/{zone}/rulesets list endpoint returns summary objects —
   // the `rules` array is NOT populated (only available on individual ruleset GET).
@@ -334,11 +323,10 @@ export async function generateAppsecData(input: {
 
   // ── 1. REST config (parallel) ───────────────────────────────────────────────
   const config = await fetchAppSecConfig(token, zoneId);
-  const legacyRateLimitsUnavailable = Boolean(config.rateLimitRulesUnavailable);
-  if (legacyRateLimitsUnavailable) {
-    errors.rateLimitRules = "Legacy rate limiting rules unavailable";
+  for (const [k, msg] of Object.entries(config.configErrors ?? {})) {
+    errors[k] = msg;
   }
-  if (config.ciphersUnavailable) {
+  if (config.ciphersUnavailable && !errors.cipherSuites) {
     errors.cipherSuites = "Cipher suites setting unavailable";
   }
 
@@ -1061,8 +1049,10 @@ export async function generateAppsecData(input: {
   const certificates = transformCerts(config.certs as CfCertPack[]);
 
   // ── 11. Rate limits & WAF managed rules ───────────────────────────────────────
-  const rateLimitRules = transformRateLimits(config.rateLimits as CfRateLimit[]);
-  // Rulesets-based rate limiting (phase http_ratelimit) is the current mechanism; count both kinds.
+  // Cloudflare migrated all legacy rate limits to the Ruleset Engine:
+  // https://developers.cloudflare.com/waf/reference/legacy/old-rate-limiting/
+  // Keep the legacy field for response compatibility, but don't query the retired API.
+  const rateLimitRules: RateLimitRule[] = [];
   const rateLimiting = rateLimitCoverage({ legacy: rateLimitRules, rules: customWafRules });
   const wafManagedRules = extractWafManagedRules(config.rulesets as CfRuleset[]);
 
@@ -1332,7 +1322,7 @@ export async function generateAppsecData(input: {
     });
   }
 
-  if (!alwaysHttpsEnabled) {
+  if (!alwaysHttpsEnabled && !errors.alwaysHttps) {
     recommendations.push({
       priority: "high",
       title: 'Enable "Always Use HTTPS"',
@@ -1347,7 +1337,7 @@ export async function generateAppsecData(input: {
     });
   }
 
-  if (!tls13On) {
+  if (!tls13On && !errors.tls13) {
     recommendations.push({
       priority: "medium",
       title: "Enable TLS 1.3",
@@ -1492,12 +1482,12 @@ export async function generateAppsecData(input: {
 
   // ── Rate Limiting ─────────────────────────────────────────────────────────────
 
-  const rateLimitInventoryComplete = !customRulesUnavailable && !legacyRateLimitsUnavailable;
+  const rateLimitInventoryComplete = !customRulesUnavailable;
   if (rateLimiting.total === 0 && rateLimitInventoryComplete) {
     recommendations.push({
       priority: "high",
       title: "Configure Rate Limiting on Login & API Endpoints",
-      description: "No rate limiting rules are configured. Login endpoints without rate limiting are vulnerable to brute-force and credential stuffing attacks.",
+      description: "No rate limiting rules were found in the zone ruleset. Check for account-level controls before adding rules for sensitive endpoints.",
       benefit: "Prevents account takeovers, reduces API abuse, protects against credential stuffing",
       ruleTemplate: {
         type: "rate_limit",
@@ -1512,7 +1502,7 @@ export async function generateAppsecData(input: {
     recommendations.push({
       priority: "low",
       title: "Expand Rate Limiting Coverage",
-      description: `Only ${rateLimiting.active} enabled rate limiting rule(s) configured. Add rules to protect API endpoints, password reset, and checkout flows.`,
+      description: `${rateLimiting.active} enabled rate limiting rule(s) were found in the zone ruleset. Review coverage alongside any account-level controls.`,
       benefit: "Comprehensive rate limiting prevents API abuse and automated attacks across all sensitive endpoints",
       ruleTemplate: {
         type: "rate_limit",
@@ -1579,7 +1569,7 @@ export async function generateAppsecData(input: {
 
   // ── Performance ───────────────────────────────────────────────────────────────
 
-  if (!http3On) {
+  if (!http3On && !errors.zoneSettings) {
     recommendations.push({
       priority: "low",
       title: "Enable HTTP/3 (QUIC) for Better Mobile Performance",
@@ -1594,7 +1584,7 @@ export async function generateAppsecData(input: {
     });
   }
 
-  if (!brotliOn) {
+  if (!brotliOn && !errors.zoneSettings) {
     recommendations.push({
       priority: "low",
       title: "Enable Brotli Compression",
@@ -1609,7 +1599,7 @@ export async function generateAppsecData(input: {
     });
   }
 
-  if (!earlyHintsOn) {
+  if (!earlyHintsOn && !errors.zoneSettings) {
     recommendations.push({
       priority: "low",
       title: "Enable Early Hints (103 Status)",
@@ -1624,7 +1614,7 @@ export async function generateAppsecData(input: {
     });
   }
 
-  if (!config.apiShield) {
+  if (!config.apiShield && !errors.apiShieldConfig) {
     recommendations.push({
       priority: "low",
       title: "Enable API Shield for API Endpoint Protection",
@@ -1740,7 +1730,7 @@ export async function generateAppsecData(input: {
   }
 
   // ── Leaked Credential Check ───────────────────────────────────────────────────
-  if (leakedCredentialStatus?.enabled !== true) {
+  if (leakedCredentialStatus?.enabled !== true && !errors.leakedCredentialStatus) {
     recommendations.push({
       priority: "high",
       title: "Leaked Credential Check Not Enabled",
@@ -1779,7 +1769,7 @@ export async function generateAppsecData(input: {
 
   // ── AI Security for Apps ──────────────────────────────────────────────────────
   const llmLabel = apiUseCaseLabels.find((r) => r.label === "cf-llm");
-  if (aiSecurityStatusRaw?.enabled !== true) {
+  if (aiSecurityStatusRaw?.enabled !== true && !errors.aiSecurityStatus) {
     recommendations.push({
       priority: llmLabel && llmLabel.operationCount > 0 ? "high" : "low",
       title: llmLabel && llmLabel.operationCount > 0
@@ -1878,7 +1868,7 @@ export async function generateAppsecData(input: {
   }
 
   // ── Malicious Uploads (Content Scanning) ──────────────────────────────────────
-  if (contentScanningStatusRaw?.value !== "on") {
+  if (contentScanningStatusRaw?.value !== "on" && !errors.contentScanningStatus) {
     recommendations.push({
       priority: "medium",
       title: "Malicious Upload Scanning Not Enabled",

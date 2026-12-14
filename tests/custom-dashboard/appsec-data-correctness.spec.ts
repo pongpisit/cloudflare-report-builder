@@ -430,7 +430,8 @@ test("managed WAF rulesets are described as listed, and failed legacy rate-limit
   expect(pack.snapshot.risks).not.toContain("ratelimit");
 });
 
-test("generateAppsecData propagates cipherSuites and rateLimitRules failures and classifies same-zone referrers from zone name", async () => {
+test("generateAppsecData reads zone rate limits from Rulesets without querying the retired API", async () => {
+  let legacyCalls = 0;
   await withFetch(gqlFor({
     TopReferrers: {
       httpRequestsAdaptiveGroups: [
@@ -440,24 +441,91 @@ test("generateAppsecData propagates cipherSuites and rateLimitRules failures and
     },
   }), url => {
     if (url.endsWith(`/zones/${ZONE}`)) return { success: true, result: { id: ZONE, name: "shop.example", status: "active", plan: { name: "Enterprise" } } };
-    if (url.includes(`/zones/${ZONE}/rulesets`)) return { success: true, result: [] };
+    if (url.includes("/rate_limits")) { legacyCalls++; return undefined; }
+    if (url.endsWith(`/zones/${ZONE}/rulesets`)) return { success: true, result: [{ id: "limits", kind: "zone", phase: "http_ratelimit" }] };
+    if (url.endsWith(`/zones/${ZONE}/rulesets/limits`)) return { success: true, result: { rules: [
+      { id: "on", enabled: true, action: "block" }, { id: "off", enabled: false, action: "log" },
+    ] } };
     if (url.includes("/settings/min_tls_version")) return { success: true, result: { id: "min_tls_version", value: "1.2" } };
     if (url.includes("/dns_records")) return { success: true, result: [], result_info: { total_count: 0, total_pages: 1 } };
-    // /settings/ciphers and /rate_limits return 500 via undefined
+    // /settings/ciphers returns 500 via undefined
     return undefined;
   }, async () => {
     const data = await generate() as unknown as Record<string, unknown> & {
       errors: Record<string, string>;
       referrerCategoryTotals: Record<string, number>;
       topReferrers: Array<{ refererHost: string; category: string }>;
-      recommendations: Array<{ title: string }>;
+      customWafRules: Array<{ id: string; phase: string; enabled: boolean }>;
     };
     expect(data.errors.cipherSuites).toBeTruthy();
-    expect(data.errors.rateLimitRules).toBeTruthy();
+    expect(legacyCalls).toBe(0);
+    expect(data.errors.rateLimitRules).toBeUndefined();
+    expect(data.errors.customWafRules).toBeUndefined();
+    expect(data.customWafRules).toEqual([
+      expect.objectContaining({ id: "on", phase: "http_ratelimit", enabled: true }),
+      expect.objectContaining({ id: "off", phase: "http_ratelimit", enabled: false }),
+    ]);
     expect(data.referrerCategoryTotals).toMatchObject({ same_zone: 30, referral: 12 });
     expect(data.topReferrers.find(r => r.refererHost === "checkout.shop.example")?.category).toBe("same_zone");
     expect(data.topReferrers.find(r => r.refererHost === "badshop.example")?.category).toBe("referral");
-    // Must not claim "no rate limiting rules are configured" when legacy rate limits failed to load.
-    expect(data.recommendations.some(r => /Rate Limiting/.test(r.title))).toBe(false);
+
   });
+});
+
+test("all GraphQL queries declare Time! (never Date!) for ISO timestamp windows and surface upstream failures instead of hiding them", async () => {
+  const seenQueries: Array<{ op: string; query: string }> = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.endsWith("/graphql")) {
+      const body = JSON.parse(String(init?.body)) as { query: string; variables?: Record<string, unknown> };
+      const op = body.query.match(/query\s+(\w+)/)?.[1] ?? "anonymous";
+      seenQueries.push({ op, query: body.query });
+      return Response.json({ errors: [{ message: `synthetic gql error for ${op}` }] });
+    }
+    return new Response("{}", { status: 503 });
+  }) as typeof fetch;
+
+  try {
+    const data = await generateAppsecData({ token: "t", zoneId: ZONE, accountId: "a".repeat(32), days: 7, tzOffset: 0 }) as unknown as {
+      errors: Record<string, string>;
+      recommendations: Array<{ title: string }>;
+    };
+
+    // Every GraphQL query that uses datetime_geq must declare $since: Time! or $since: string!, never Date!.
+    const dateTypeBugs = seenQueries.filter(
+      ({ query }) => query.includes("datetime_geq") && /\$since:\s*Date!/.test(query)
+    );
+    expect(dateTypeBugs.map(q => q.op)).toEqual([]);
+
+    // Previously silently swallowed GraphQL & REST failures now surface in data.errors.
+    for (const key of [
+      "topClientIps", "ja3", "ja4", "sourceBrowsers", "sourceOs", "sourceAsns",
+      "apiTrafficSeries", "apiTopPaths", "apiMethods", "apiStatus",
+      "wafAttackClassif", "wafRuleEffect", "nxdomainHotspots",
+      "aiCrawlerSeries", "aiCrawlerBots", "aiCrawlerStatus", "aiCrawlerTopPaths", "aiReferralTraffic",
+      "apiSchemas", "apiJwtConfigs", "leakedCredentialStatus", "contentScanningStatus", "aiSecurityStatus",
+      "zoneSettings", "alwaysHttps", "tls13", "apiShieldConfig", "cipherSuites",
+    ]) {
+      expect(data.errors[key], `expected data.errors.${key} to be recorded`).toBeTruthy();
+    }
+
+    // Must not generate "Enable X" recommendations when the config endpoint for X failed.
+    const recTitles = data.recommendations.map(r => r.title);
+    for (const forbidden of [
+      'Enable "Always Use HTTPS"',
+      "Enable TLS 1.3",
+      "Enable HTTP/3",
+      "Enable Brotli",
+      "Enable Early Hints",
+      "Enable API Shield",
+      "Leaked Credential Check Not Enabled",
+      "AI Security for Apps Not Enabled",
+      "Malicious Upload Scanning Not Enabled",
+    ]) {
+      expect(recTitles.some(t => t.includes(forbidden)), `unexpected recommendation "${forbidden}" when config read failed`).toBe(false);
+    }
+  } finally {
+    globalThis.fetch = original;
+  }
 });

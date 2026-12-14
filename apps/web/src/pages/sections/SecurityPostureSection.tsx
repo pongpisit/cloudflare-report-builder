@@ -287,7 +287,7 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
               subtitle={`Hybrid PQC vs classical across the ${pqcSummary.knownGroupCoveragePct}% of visitor requests with a recorded key exchange group`}
               colors={PQC_COLORS}
               height={220}
-              legendPosition="bottom"
+              legendPosition="below"
             />
           ) : (
             <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5 flex flex-col justify-between">
@@ -460,7 +460,7 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
       {hasErrors && (
         <div className="bg-cf-gray-50 border border-cf-gray-200 rounded-xl p-4">
           <p className="text-xs font-semibold text-cf-gray-600 mb-2">
-            Some data sections were unavailable (check token permissions):
+            Some Cloudflare data sources could not be read:
           </p>
           <ul className="space-y-1">
             {Object.entries(errors).map(([k, v]) => (

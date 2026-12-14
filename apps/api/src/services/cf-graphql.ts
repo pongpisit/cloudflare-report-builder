@@ -81,6 +81,11 @@ export function rangeFilterClause(since: string): string {
     : "date_geq: $since, date_lt: $until";
 }
 
+/** Matching GraphQL variable type for rangeFilterClause(): Time! for ISO timestamps, Date! for YYYY-MM-DD. */
+export function rangeVarType(since: string): "Time!" | "Date!" {
+  return since.includes("T") ? "Time!" : "Date!";
+}
+
 /** Like gql() but extracts from data.viewer.accounts[0] (account-level datasets). */
 async function gqlAccount<T = unknown>(
   token: string,
@@ -732,7 +737,7 @@ export async function fetchWafTopRules(
   limit = 10
 ): Promise<WafTopRuleRow[]> {
   const query = `
-    query WafTopRules($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query WafTopRules($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -789,7 +794,7 @@ export async function fetchWafAttackScoreBreakdown(
   limit = 20
 ): Promise<WafAttackScoreRow[]> {
   const query = `
-    query WafAttackScore($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query WafAttackScore($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -1824,7 +1829,7 @@ export async function fetchTopThreatIps(
   limit = 20
 ): Promise<ThreatIpRow[]> {
   const query = `
-    query TopThreatIps($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query TopThreatIps($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -1873,7 +1878,7 @@ export async function fetchTopThreatAsns(
   limit = 10
 ): Promise<ThreatAsnRow[]> {
   const query = `
-    query TopThreatAsns($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query TopThreatAsns($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -1932,7 +1937,7 @@ export async function fetchTopUserAgents(
   limit = 15
 ): Promise<UserAgentRow[]> {
   const query = `
-    query TopUserAgents($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query TopUserAgents($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -2584,23 +2589,18 @@ export async function fetchTopDnsHostnames(
     }
   `;
 
-  try {
-    const data = await gqlDnsExact<{
-      dnsAnalyticsAdaptiveGroups: Array<{
-        dimensions: { queryName: string; queryType: string };
-        count: number;
-      }>;
-    }>((query: string, vars: Record<string, unknown>) => gqlAccount(token, query, vars), buildQuery, { accountTag: accountId, since, until, zoneTag: zoneId, limit }, since);
+  const data = await gqlDnsExact<{
+    dnsAnalyticsAdaptiveGroups: Array<{
+      dimensions: { queryName: string; queryType: string };
+      count: number;
+    }>;
+  }>((query: string, vars: Record<string, unknown>) => gqlAccount(token, query, vars), buildQuery, { accountTag: accountId, since, until, zoneTag: zoneId, limit }, since);
 
-    return (data.dnsAnalyticsAdaptiveGroups ?? []).map((r) => ({
-      hostname: (r.dimensions.queryName ?? "").replace(/\.$/, "").toLowerCase(),
-      queryType: r.dimensions.queryType,
-      count: r.count,
-    })).filter((r) => r.hostname.length > 0);
-  } catch {
-    // If queryName dimension not available, return empty (will fall back to record order)
-    return [];
-  }
+  return (data.dnsAnalyticsAdaptiveGroups ?? []).map((r) => ({
+    hostname: (r.dimensions.queryName ?? "").replace(/\.$/, "").toLowerCase(),
+    queryType: r.dimensions.queryType,
+    count: r.count,
+  })).filter((r) => r.hostname.length > 0);
 }
 
 // =============================================================================
@@ -2682,7 +2682,7 @@ export async function fetchSecurityEventsByService(
   limit = 30
 ): Promise<SecurityEventByServiceRow[]> {
   const query = `
-    query SecurityEventsByService($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query SecurityEventsByService($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -2804,21 +2804,17 @@ export async function fetchSourceBrowsers(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { userAgentBrowser: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      browser: r.dimensions.userAgentBrowser || "Unknown",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { userAgentBrowser: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    browser: r.dimensions.userAgentBrowser || "Unknown",
+    requests: r.count,
+  }));
 }
 
 // -- Source Operating Systems -------------------------------------------------
@@ -2847,21 +2843,17 @@ export async function fetchSourceOs(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { userAgentOS: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      os: r.dimensions.userAgentOS || "Unknown",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { userAgentOS: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    os: r.dimensions.userAgentOS || "Unknown",
+    requests: r.count,
+  }));
 }
 
 // -- Source JA3 Fingerprints --------------------------------------------------
@@ -2890,21 +2882,17 @@ export async function fetchJa3Fingerprints(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { ja3Hash: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      hash: r.dimensions.ja3Hash || "(Empty JA3 Fingerprint)",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { ja3Hash: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    hash: r.dimensions.ja3Hash || "(Empty JA3 Fingerprint)",
+    requests: r.count,
+  }));
 }
 
 // -- Source JA4 Fingerprints --------------------------------------------------
@@ -2933,21 +2921,17 @@ export async function fetchJa4Fingerprints(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { ja4: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      hash: r.dimensions.ja4 || "(Empty JA4 Fingerprint)",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { ja4: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    hash: r.dimensions.ja4 || "(Empty JA4 Fingerprint)",
+    requests: r.count,
+  }));
 }
 
 // =============================================================================
@@ -3119,26 +3103,22 @@ export async function fetchTopClientIps(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { clientIP: string };
-        sum: { edgeResponseBytes: number };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { clientIP: string };
+      sum: { edgeResponseBytes: number };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
 
-    return (data.httpRequestsAdaptiveGroups ?? [])
-      .filter((r) => r.dimensions.clientIP)
-      .map((r) => ({
-        ip: r.dimensions.clientIP,
-        requests: r.count,
-        bytes: r.sum?.edgeResponseBytes ?? 0,
-      }));
-  } catch {
-    return [];
-  }
+  return (data.httpRequestsAdaptiveGroups ?? [])
+    .filter((r) => r.dimensions.clientIP)
+    .map((r) => ({
+      ip: r.dimensions.clientIP,
+      requests: r.count,
+      bytes: r.sum?.edgeResponseBytes ?? 0,
+    }));
 }
 
 /**
@@ -3175,22 +3155,18 @@ export async function fetchTopXRequestedWith(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { xRequestedWith: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { xRequestedWith: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
 
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      header: r.dimensions.xRequestedWith || "(empty)",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    header: r.dimensions.xRequestedWith || "(empty)",
+    requests: r.count,
+  }));
 }
 
 /**
@@ -3234,25 +3210,21 @@ export async function fetchDashboardSparklines(
     }
   `;
 
-  try {
-    const data = await gql<{
-      series: Array<{
-        count: number;
-        avg: { sampleInterval: number };
-        sum: { edgeResponseBytes: number; visits: number };
-        dimensions: { ts: string };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  const data = await gql<{
+    series: Array<{
+      count: number;
+      avg: { sampleInterval: number };
+      sum: { edgeResponseBytes: number; visits: number };
+      dimensions: { ts: string };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    return (data.series ?? []).map((r) => ({
-      ts: r.dimensions.ts,
-      requests: r.count,
-      bytes: r.sum?.edgeResponseBytes ?? 0,
-      visits: r.sum?.visits ?? 0,
-    }));
-  } catch {
-    return [];
-  }
+  return (data.series ?? []).map((r) => ({
+    ts: r.dimensions.ts,
+    requests: r.count,
+    bytes: r.sum?.edgeResponseBytes ?? 0,
+    visits: r.sum?.visits ?? 0,
+  }));
 }
 
 // -- Source ASNs (top by requests, not just threat IPs) ----------------------
@@ -3282,22 +3254,18 @@ export async function fetchSourceAsns(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { clientAsn: number; clientAsnDescription: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      asn: r.dimensions.clientAsn,
-      asnName: r.dimensions.clientAsnDescription || `AS${r.dimensions.clientAsn}`,
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { clientAsn: number; clientAsnDescription: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    asn: r.dimensions.clientAsn,
+    asnName: r.dimensions.clientAsnDescription || `AS${r.dimensions.clientAsn}`,
+    requests: r.count,
+  }));
 }
 
 // =============================================================================
@@ -3347,19 +3315,17 @@ export async function fetchApiTrafficTimeSeries(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { date: string };
-        count: number;
-        sum: { edgeResponseBytes: number };
-        avg: { sampleInterval: number };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      date: r.dimensions.date, requests: r.count, bytes: r.sum?.edgeResponseBytes ?? 0,
-    }));
-  } catch { return []; }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { date: string };
+      count: number;
+      sum: { edgeResponseBytes: number };
+      avg: { sampleInterval: number };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    date: r.dimensions.date, requests: r.count, bytes: r.sum?.edgeResponseBytes ?? 0,
+  }));
 }
 
 export interface ApiTopPath { host: string; path: string; requests: number; bytes: number; }
@@ -3396,22 +3362,20 @@ export async function fetchApiTopPaths(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { clientRequestHTTPHost: string; clientRequestPath: string };
-        count: number;
-        sum: { edgeResponseBytes: number };
-        avg: { sampleInterval: number };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      host:     r.dimensions.clientRequestHTTPHost || "",
-      path:     r.dimensions.clientRequestPath || "/",
-      requests: r.count,
-      bytes:    r.sum?.edgeResponseBytes ?? 0,
-    }));
-  } catch { return []; }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { clientRequestHTTPHost: string; clientRequestPath: string };
+      count: number;
+      sum: { edgeResponseBytes: number };
+      avg: { sampleInterval: number };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    host:     r.dimensions.clientRequestHTTPHost || "",
+    path:     r.dimensions.clientRequestPath || "/",
+    requests: r.count,
+    bytes:    r.sum?.edgeResponseBytes ?? 0,
+  }));
 }
 
 export interface ApiMethodRow { method: string; requests: number; }
@@ -3447,18 +3411,16 @@ export async function fetchApiMethodBreakdown(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { clientRequestHTTPMethodName: string };
-        count: number;
-        avg: { sampleInterval: number };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      method: r.dimensions.clientRequestHTTPMethodName || "UNKNOWN", requests: r.count,
-    }));
-  } catch { return []; }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { clientRequestHTTPMethodName: string };
+      count: number;
+      avg: { sampleInterval: number };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    method: r.dimensions.clientRequestHTTPMethodName || "UNKNOWN", requests: r.count,
+  }));
 }
 
 // ─── WAF Attack Classification ────────────────────────────────────────────────
@@ -3554,7 +3516,7 @@ export async function fetchWafAttackClassification(
   categoriesMap?: Map<string, string[]>
 ): Promise<WafAttackCategory[]> {
   const query = `
-    query WafAttackClassif($zoneTag: string!, $since: Date!, $until: Date!) {
+    query WafAttackClassif($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -3569,35 +3531,33 @@ export async function fetchWafAttackClassification(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      firewallEventsAdaptiveGroups: Array<{
-        count: number;
-        dimensions: { description: string; source: string; ruleId: string };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  const data = await gql<{
+    firewallEventsAdaptiveGroups: Array<{
+      count: number;
+      dimensions: { description: string; source: string; ruleId: string };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    const catMap = new Map<string, { count: number; sources: Set<string>; classifiedBy: "cloudflare-tag" | "heuristic" }>();
-    for (const r of data.firewallEventsAdaptiveGroups ?? []) {
-      const { category: cat, classifiedBy } = classifyWafEvent(
-        r.dimensions.description || "", r.dimensions.source || "", r.dimensions.ruleId, categoriesMap
-      );
-      const existing = catMap.get(cat) ?? { count: 0, sources: new Set<string>(), classifiedBy };
-      existing.count += r.count;
-      if (r.dimensions.source) existing.sources.add(r.dimensions.source);
-      // A real Cloudflare tag classification always wins the label over a heuristic one.
-      if (classifiedBy === "cloudflare-tag") existing.classifiedBy = "cloudflare-tag";
-      catMap.set(cat, existing);
-    }
-    return Array.from(catMap.entries())
-      .map(([category, { count, sources, classifiedBy }]) => ({
-        category,
-        count,
-        sources: Array.from(sources),
-        classifiedBy,
-      }))
-      .sort((a, b) => b.count - a.count);
-  } catch { return []; }
+  const catMap = new Map<string, { count: number; sources: Set<string>; classifiedBy: "cloudflare-tag" | "heuristic" }>();
+  for (const r of data.firewallEventsAdaptiveGroups ?? []) {
+    const { category: cat, classifiedBy } = classifyWafEvent(
+      r.dimensions.description || "", r.dimensions.source || "", r.dimensions.ruleId, categoriesMap
+    );
+    const existing = catMap.get(cat) ?? { count: 0, sources: new Set<string>(), classifiedBy };
+    existing.count += r.count;
+    if (r.dimensions.source) existing.sources.add(r.dimensions.source);
+    // A real Cloudflare tag classification always wins the label over a heuristic one.
+    if (classifiedBy === "cloudflare-tag") existing.classifiedBy = "cloudflare-tag";
+    catMap.set(cat, existing);
+  }
+  return Array.from(catMap.entries())
+    .map(([category, { count, sources, classifiedBy }]) => ({
+      category,
+      count,
+      sources: Array.from(sources),
+      classifiedBy,
+    }))
+    .sort((a, b) => b.count - a.count);
 }
 
 // ─── Suspicious Activity — Account Takeover ───────────────────────────────────
@@ -3980,7 +3940,7 @@ export async function fetchWafRuleEffectiveness(
   token: string, zoneId: string, since: string, until: string, limit = 15
 ): Promise<WafRuleEffectiveness[]> {
   const query = `
-    query WafRuleEffective($zoneTag: string!, $since: Date!, $until: Date!) {
+    query WafRuleEffective($zoneTag: string!, $since: ${rangeVarType(since)}, $until: ${rangeVarType(since)}) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -3995,46 +3955,44 @@ export async function fetchWafRuleEffectiveness(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      firewallEventsAdaptiveGroups: Array<{
-        count: number;
-        dimensions: { ruleId: string; description: string; action: string };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  const data = await gql<{
+    firewallEventsAdaptiveGroups: Array<{
+      count: number;
+      dimensions: { ruleId: string; description: string; action: string };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    const ruleMap = new Map<string, {
-      description: string;
-      blocks: number; challenges: number; logs: number; total: number;
-    }>();
-    for (const r of data.firewallEventsAdaptiveGroups ?? []) {
-      const id = r.dimensions.ruleId || "unknown";
-      const existing = ruleMap.get(id) ?? {
-        description: r.dimensions.description || "",
-        blocks: 0, challenges: 0, logs: 0, total: 0,
-      };
-      existing.total += r.count;
-      const action = r.dimensions.action;
-      if (action === "block") existing.blocks += r.count;
-      else if (action === "challenge" || action === "managed_challenge" || action === "js_challenge") {
-        existing.challenges += r.count;
-      } else if (action === "log") existing.logs += r.count;
-      ruleMap.set(id, existing);
-    }
-    return Array.from(ruleMap.entries())
-      .filter(([, v]) => v.blocks + v.challenges > 0)
-      .map(([ruleId, v]) => ({
-        ruleId,
-        description: v.description,
-        totalHits: v.total,
-        blocks: v.blocks,
-        challenges: v.challenges,
-        logs: v.logs,
-        blockRate: v.total > 0 ? Math.round((v.blocks / v.total) * 100) : 0,
-      }))
-      .sort((a, b) => b.totalHits - a.totalHits)
-      .slice(0, limit);
-  } catch { return []; }
+  const ruleMap = new Map<string, {
+    description: string;
+    blocks: number; challenges: number; logs: number; total: number;
+  }>();
+  for (const r of data.firewallEventsAdaptiveGroups ?? []) {
+    const id = r.dimensions.ruleId || "unknown";
+    const existing = ruleMap.get(id) ?? {
+      description: r.dimensions.description || "",
+      blocks: 0, challenges: 0, logs: 0, total: 0,
+    };
+    existing.total += r.count;
+    const action = r.dimensions.action;
+    if (action === "block") existing.blocks += r.count;
+    else if (action === "challenge" || action === "managed_challenge" || action === "js_challenge") {
+      existing.challenges += r.count;
+    } else if (action === "log") existing.logs += r.count;
+    ruleMap.set(id, existing);
+  }
+  return Array.from(ruleMap.entries())
+    .filter(([, v]) => v.blocks + v.challenges > 0)
+    .map(([ruleId, v]) => ({
+      ruleId,
+      description: v.description,
+      totalHits: v.total,
+      blocks: v.blocks,
+      challenges: v.challenges,
+      logs: v.logs,
+      blockRate: v.total > 0 ? Math.round((v.blocks / v.total) * 100) : 0,
+    }))
+    .sort((a, b) => b.totalHits - a.totalHits)
+    .slice(0, limit);
 }
 
 // ─── DNS NXDOMAIN Hotspots ────────────────────────────────────────────────────
@@ -4072,18 +4030,16 @@ export async function fetchNxdomainHotspots(
       }
     }
   `;
-  try {
-    const data = await gqlDnsExact<{
-      dnsAnalyticsAdaptiveGroups: Array<{
-        count: number;
-        dimensions: { queryName: string };
-      }>;
-    }>((query: string, vars: Record<string, unknown>) => gql(token, query, vars), buildQuery, { zoneTag: zoneId, since, until, limit }, since);
+  const data = await gqlDnsExact<{
+    dnsAnalyticsAdaptiveGroups: Array<{
+      count: number;
+      dimensions: { queryName: string };
+    }>;
+  }>((query: string, vars: Record<string, unknown>) => gql(token, query, vars), buildQuery, { zoneTag: zoneId, since, until, limit }, since);
 
-    return (data.dnsAnalyticsAdaptiveGroups ?? [])
-      .filter((r) => r.dimensions.queryName)
-      .map((r) => ({ name: r.dimensions.queryName, count: r.count }));
-  } catch { return []; }
+  return (data.dnsAnalyticsAdaptiveGroups ?? [])
+    .filter((r) => r.dimensions.queryName)
+    .map((r) => ({ name: r.dimensions.queryName, count: r.count }));
 }
 
 export interface ApiStatusRow { status: number; requests: number; }
@@ -4119,18 +4075,16 @@ export async function fetchApiStatusBreakdown(
       }
     }
   `;
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { edgeResponseStatus: number };
-        count: number;
-        avg: { sampleInterval: number };
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      status: r.dimensions.edgeResponseStatus, requests: r.count,
-    }));
-  } catch { return []; }
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { edgeResponseStatus: number };
+      count: number;
+      avg: { sampleInterval: number };
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    status: r.dimensions.edgeResponseStatus, requests: r.count,
+  }));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -4200,21 +4154,17 @@ export async function fetchAiCrawlerTimeSeries(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{ dimensions: { date: string }; count: number }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{ dimensions: { date: string }; count: number }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    const byDate = new Map<string, number>();
-    for (const r of data.httpRequestsAdaptiveGroups ?? []) {
-      byDate.set(r.dimensions.date, (byDate.get(r.dimensions.date) ?? 0) + r.count);
-    }
-    return Array.from(byDate.entries())
-      .map(([date, requests]) => ({ date, requests }))
-      .sort((a, b) => a.date.localeCompare(b.date));
-  } catch {
-    return [];
+  const byDate = new Map<string, number>();
+  for (const r of data.httpRequestsAdaptiveGroups ?? []) {
+    byDate.set(r.dimensions.date, (byDate.get(r.dimensions.date) ?? 0) + r.count);
   }
+  return Array.from(byDate.entries())
+    .map(([date, requests]) => ({ date, requests }))
+    .sort((a, b) => a.date.localeCompare(b.date));
 }
 
 // ─── AI Crawler — Named Bot Breakdown (with bandwidth) ────────────────────────
@@ -4262,40 +4212,36 @@ export async function fetchAiCrawlerBots(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { userAgent: string };
-        sum: { edgeResponseBytes: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { userAgent: string };
+      sum: { edgeResponseBytes: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
 
-    // Group raw userAgent rows onto their reference bot (multiple exact UA
-    // strings from the same bot family can appear — merge them).
-    const byBot = new Map<string, AiCrawlerBotRow>();
-    for (const r of data.httpRequestsAdaptiveGroups ?? []) {
-      const ref = findBotByUserAgent(r.dimensions.userAgent);
-      if (!ref) continue; // shouldn't happen given the OR filter, but be safe
-      const existing = byBot.get(ref.name);
-      if (existing) {
-        existing.requests += r.count;
-        existing.bytes += r.sum?.edgeResponseBytes ?? 0;
-      } else {
-        byBot.set(ref.name, {
-          botName: ref.name,
-          operator: ref.operator,
-          category: ref.category,
-          requests: r.count,
-          bytes: r.sum?.edgeResponseBytes ?? 0,
-        });
-      }
+  // Group raw userAgent rows onto their reference bot (multiple exact UA
+  // strings from the same bot family can appear — merge them).
+  const byBot = new Map<string, AiCrawlerBotRow>();
+  for (const r of data.httpRequestsAdaptiveGroups ?? []) {
+    const ref = findBotByUserAgent(r.dimensions.userAgent);
+    if (!ref) continue; // shouldn't happen given the OR filter, but be safe
+    const existing = byBot.get(ref.name);
+    if (existing) {
+      existing.requests += r.count;
+      existing.bytes += r.sum?.edgeResponseBytes ?? 0;
+    } else {
+      byBot.set(ref.name, {
+        botName: ref.name,
+        operator: ref.operator,
+        category: ref.category,
+        requests: r.count,
+        bytes: r.sum?.edgeResponseBytes ?? 0,
+      });
     }
-
-    return Array.from(byBot.values()).sort((a, b) => b.requests - a.requests);
-  } catch {
-    return [];
   }
+
+  return Array.from(byBot.values()).sort((a, b) => b.requests - a.requests);
 }
 
 // ─── AI Crawler — Status Code Breakdown (allowed vs blocked) ──────────────────
@@ -4335,18 +4281,14 @@ export async function fetchAiCrawlerStatusBreakdown(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{ dimensions: { edgeResponseStatus: number }; count: number }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{ dimensions: { edgeResponseStatus: number }; count: number }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      status: r.dimensions.edgeResponseStatus,
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    status: r.dimensions.edgeResponseStatus,
+    requests: r.count,
+  }));
 }
 
 // ─── AI Crawler — Top Paths ────────────────────────────────────────────────────
@@ -4385,22 +4327,18 @@ export async function fetchAiCrawlerTopPaths(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { clientRequestHTTPHost: string; clientRequestPath: string };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until, limit });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { clientRequestHTTPHost: string; clientRequestPath: string };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until, limit });
 
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      host: r.dimensions.clientRequestHTTPHost || "",
-      path: r.dimensions.clientRequestPath || "/",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    host: r.dimensions.clientRequestHTTPHost || "",
+    path: r.dimensions.clientRequestPath || "/",
+    requests: r.count,
+  }));
 }
 
 // ─── AI Referral Traffic ───────────────────────────────────────────────────────
@@ -4443,26 +4381,22 @@ export async function fetchAiReferralTraffic(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { date: string; clientRefererHost: string };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { date: string; clientRefererHost: string };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    const byKey = new Map<string, AiReferralRow>();
-    for (const r of data.httpRequestsAdaptiveGroups ?? []) {
-      const operator = findOperatorByRefererHost(r.dimensions.clientRefererHost) ?? "Other";
-      const key = `${r.dimensions.date}|${operator}`;
-      const existing = byKey.get(key);
-      if (existing) existing.requests += r.count;
-      else byKey.set(key, { date: r.dimensions.date, operator, requests: r.count });
-    }
-    return Array.from(byKey.values()).sort((a, b) => a.date.localeCompare(b.date));
-  } catch {
-    return [];
+  const byKey = new Map<string, AiReferralRow>();
+  for (const r of data.httpRequestsAdaptiveGroups ?? []) {
+    const operator = findOperatorByRefererHost(r.dimensions.clientRefererHost) ?? "Other";
+    const key = `${r.dimensions.date}|${operator}`;
+    const existing = byKey.get(key);
+    if (existing) existing.requests += r.count;
+    else byKey.set(key, { date: r.dimensions.date, operator, requests: r.count });
   }
+  return Array.from(byKey.values()).sort((a, b) => a.date.localeCompare(b.date));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
