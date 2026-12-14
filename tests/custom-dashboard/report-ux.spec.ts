@@ -154,3 +154,29 @@ test("saved HTML has the AppSec title, no Recharts measurement helper, and a com
   await offline.close();
   expect(errors).toEqual([]);
 });
+
+test("the PQC donut is drawn fully inside its chart area, clear of the legend", async ({ page }) => {
+  const data = appsecExample() as unknown as Record<string, unknown>;
+  const total = 196_900_000;
+  data.tlsKeyExchangeBreakdown = [
+    { group: "X25519MLKEM768", requests: total * 0.854, pct: 85.4, isPqc: true, isUnknown: false },
+    { group: "X25519", requests: total * 0.139, pct: 13.9, isPqc: false, isUnknown: false },
+    { group: "P-256", requests: total * 0.006, pct: 0.6, isPqc: false, isUnknown: false },
+    { group: "X25519Kyber768Draft00", requests: total * 0.001, pct: 0.1, isPqc: true, isUnknown: false },
+  ];
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  const errors = await openReport(page, data);
+  const panel = page.getByTestId("pqc-panel");
+  await panel.scrollIntoViewIfNeeded();
+  const geometry = await panel.evaluate((el) => {
+    const surface = el.querySelector("svg.recharts-surface")!.getBoundingClientRect();
+    const ring = el.querySelector("path.recharts-sector")!.getBoundingClientRect();
+    const legend = el.querySelector(".recharts-legend-wrapper")!.getBoundingClientRect();
+    return { surfaceTop: surface.top, surfaceLeft: surface.left, surfaceRight: surface.right, ringTop: ring.top, ringBottom: ring.bottom, ringLeft: ring.left, ringRight: ring.right, legendTop: legend.top };
+  });
+  expect(geometry.ringTop).toBeGreaterThanOrEqual(geometry.surfaceTop);
+  expect(geometry.ringLeft).toBeGreaterThanOrEqual(geometry.surfaceLeft);
+  expect(geometry.ringRight).toBeLessThanOrEqual(geometry.surfaceRight);
+  expect(geometry.ringBottom).toBeLessThanOrEqual(geometry.legendTop);
+  expect(errors).toEqual([]);
+});

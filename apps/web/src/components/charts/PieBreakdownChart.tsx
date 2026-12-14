@@ -92,6 +92,12 @@ export default function PieBreakdownChart({
   const isBottom = legendPosition === "bottom";
   // Bottom legend needs room below the pie; right legend needs room beside it.
   const chartHeight = isBottom ? height + Math.ceil(enriched.length / 2) * 20 : height;
+  // With a bottom legend the plot area is whatever is left after the legend wraps,
+  // which depends on label length and card width. Fixed pixel radii overflowed that
+  // area and clipped the donut's top, so size the rings relative to the plot area.
+  const OUTER_PCT = 90;
+  const outerRadius = isBottom ? `${OUTER_PCT}%` : innerRadius + 55;
+  const pieInnerRadius = isBottom ? `${Math.round((innerRadius / (innerRadius + 55)) * OUTER_PCT)}%` : innerRadius;
 
   return (
     <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5">
@@ -100,13 +106,13 @@ export default function PieBreakdownChart({
         {subtitle && <p className="text-xs text-cf-gray-500 mt-0.5">{subtitle}</p>}
       </div>
       <ResponsiveContainer width="100%" height={chartHeight}>
-        <PieChart margin={isBottom ? { top: 0, right: 0, bottom: 8, left: 0 } : undefined}>
+        <PieChart margin={isBottom ? { top: 8, right: 8, bottom: 8, left: 8 } : undefined}>
           <Pie
             data={enriched}
             cx="50%"
-            cy={isBottom ? "42%" : "50%"}
-            innerRadius={innerRadius}
-            outerRadius={innerRadius + 55}
+            cy="50%"
+            innerRadius={pieInnerRadius}
+            outerRadius={outerRadius}
             dataKey="value"
             nameKey="name"
             labelLine={false}
