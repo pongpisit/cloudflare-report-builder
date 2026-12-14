@@ -81,7 +81,7 @@ export default function DDoSBotSection({ data }: { data: AppSecData }) {
               <CheckCircle size={32} className="text-green-500 mb-2" />
               <p className="text-sm font-semibold text-green-700">No DDoS Attacks Detected</p>
               <p className="text-xs text-green-600 mt-1">
-                Cloudflare's automatic DDoS mitigation is active and no attack vectors were triggered in the past ${data.meta?.days ?? 30} days.
+                Cloudflare's automatic DDoS mitigation is active and no attack vectors were triggered in the past {data.meta?.days ?? 30} days.
               </p>
             </div>
           )}

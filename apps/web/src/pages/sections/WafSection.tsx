@@ -11,25 +11,28 @@ import SectionHeader from "../../components/SectionHeader";
 import StackedBarChart from "../../components/charts/StackedBarChart";
 import HorizontalBarChart from "../../components/charts/HorizontalBarChart";
 import PieBreakdownChart from "../../components/charts/PieBreakdownChart";
+import { actionBreakdown } from "../../../../../shared/waf-inventory";
 
 const ATTACK_CAT_COLORS = ["#EF4444","#F97316","#F59E0B","#8B5CF6","#3B82F6","#10B981","#6B7280","#EC4899"];
 
 function WafAttackClassificationChart({ data }: { data: AppSecData }) {
   const cats = (data.wafAttackClassification ?? []).filter((c) => c.count > 0);
-  if (cats.length === 0) return null;
+  if (cats.length === 0 && !(data.wafRuleEffectiveness ?? []).length) return null;
   const realTagCount = cats.filter((c) => c.classifiedBy === "cloudflare-tag").reduce((s, c) => s + c.count, 0);
   const totalCount = cats.reduce((s, c) => s + c.count, 0);
   return (
     <div className="mt-6">
-      <h3 className="text-sm font-semibold text-cf-navy mb-1">WAF Attack Classification</h3>
-      <p className="text-xs text-cf-gray-500 mb-3">
-        Block events categorised by attack type
-        {realTagCount > 0 && (
-          <> · <span className="text-cf-gray-400">{Math.round((realTagCount / Math.max(totalCount, 1)) * 100)}% classified via Cloudflare's own rule tags, remainder via pattern heuristics</span></>
-        )}
-      </p>
+      {cats.length > 0 && <>
+        <h3 className="text-sm font-semibold text-cf-navy mb-1">WAF Attack Classification</h3>
+        <p className="text-xs text-cf-gray-500 mb-3">
+          Block events categorised by attack type
+          {realTagCount > 0 && (
+            <> · <span className="text-cf-gray-400">{Math.round((realTagCount / Math.max(totalCount, 1)) * 100)}% classified via Cloudflare's own rule tags, remainder via pattern heuristics</span></>
+          )}
+        </p>
+      </>}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5 items-start">
-        <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-4">
+        {cats.length > 0 && <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-4">
           <ResponsiveContainer width="100%" height={220}>
             <BarChart data={cats.slice(0, 8)} layout="vertical" margin={{ top: 4, right: 16, bottom: 0, left: 120 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#F1F5F9"/>
@@ -41,36 +44,62 @@ function WafAttackClassificationChart({ data }: { data: AppSecData }) {
               </Bar>
             </BarChart>
           </ResponsiveContainer>
-        </div>
+        </div>}
         {/* Rule effectiveness table */}
         {(data.wafRuleEffectiveness ?? []).length > 0 && (
-          <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 overflow-hidden">
-            <div className="px-4 py-3 border-b border-cf-gray-100">
+          <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 overflow-hidden print:shadow-none print:break-inside-avoid">
+            <div className="px-4 py-3 print:py-1.5 border-b border-cf-gray-100">
               <h4 className="text-sm font-semibold text-cf-navy">Rule Effectiveness</h4>
-              <p className="text-[10px] text-cf-gray-500 mt-0.5">Block rate per WAF rule (block / total events)</p>
+              <p className="text-[10px] text-cf-gray-500 mt-0.5">
+                Action mix of each rule's events. Lists the 10 busiest rules that blocked or challenged at least once; Other covers skip, allow and any other action.
+              </p>
             </div>
-            <div className="overflow-y-auto" style={{ maxHeight: 220 }}>
+            <div className="overflow-x-auto overflow-y-auto max-h-[260px] print:max-h-none print:overflow-visible">
               <table className="w-full text-xs">
-                <thead className="sticky top-0">
+                <caption className="sr-only">WAF rule effectiveness: events per rule broken down by action</caption>
+                <thead className="sticky top-0 print:static">
                   <tr className="bg-cf-gray-50 text-cf-gray-500 uppercase tracking-wide text-[10px]">
-                    <th className="px-3 py-2 text-left font-semibold">Rule</th>
-                    <th className="px-3 py-2 text-right font-semibold">Hits</th>
-                    <th className="px-3 py-2 text-right font-semibold">Block%</th>
+                    <th scope="col" className="px-3 py-2 print:py-1 text-left font-semibold">Rule</th>
+                    <th scope="col" className="px-2 py-2 print:py-1 text-right font-semibold">Hits</th>
+                    <th scope="col" className="px-2 py-2 print:py-1 text-right font-semibold">Block</th>
+                    <th scope="col" className="px-2 py-2 print:py-1 text-right font-semibold">Chall.</th>
+                    <th scope="col" className="px-2 py-2 print:py-1 text-right font-semibold">Log</th>
+                    <th scope="col" className="px-2 py-2 print:py-1 text-right font-semibold">Other</th>
+                    <th scope="col" className="px-3 py-2 print:py-1 text-right font-semibold">Block %</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-cf-gray-100">
-                  {(data.wafRuleEffectiveness ?? []).slice(0, 10).map((r, i) => (
-                    <tr key={r.ruleId} className={i % 2 === 0 ? "bg-white" : "bg-cf-gray-50/40"}>
-                      <td className="px-3 py-1.5">
-                        <div className="font-medium text-cf-navy text-[11px]">{r.description?.slice(0, 30) || r.ruleId.slice(0, 12)}</div>
-                      </td>
-                      <td className="px-3 py-1.5 text-right font-mono text-cf-gray-600 text-[11px]">{formatNumber(r.totalHits)}</td>
-                      <td className="px-3 py-1.5 text-right font-mono font-bold text-[11px]"
-                        style={{ color: r.blockRate >= 80 ? "#EF4444" : r.blockRate >= 50 ? "#F59E0B" : "#10B981" }}>
-                        {r.blockRate}%
-                      </td>
-                    </tr>
-                  ))}
+                  {(data.wafRuleEffectiveness ?? []).slice(0, 10).map((r, i) => {
+                    const a = actionBreakdown(r);
+                    const blockPct = Math.round(a.pct.block);
+                    const name = r.description || r.ruleId.slice(0, 12);
+                    return (
+                      <tr key={`${r.ruleId}-${i}`} className={i % 2 === 0 ? "bg-white" : "bg-cf-gray-50/40"}>
+                        <td className="px-3 py-1.5 print:py-1 max-w-[200px]">
+                          <div className="font-medium text-cf-navy text-[11px] truncate print:whitespace-normal print:overflow-visible" title={name}>{name}</div>
+                          <div
+                            role="img"
+                            aria-label={`Action mix: ${a.pct.block}% block, ${a.pct.challenge}% challenge, ${a.pct.log}% log, ${a.pct.other}% other`}
+                            className="mt-1 flex h-1.5 w-full overflow-hidden bg-cf-gray-100"
+                          >
+                            <span style={{ width: `${a.pct.block}%`, backgroundColor: WAF_COLORS.block }} />
+                            <span style={{ width: `${a.pct.challenge}%`, backgroundColor: WAF_COLORS.managed_challenge }} />
+                            <span style={{ width: `${a.pct.log}%`, backgroundColor: WAF_COLORS.log }} />
+                            <span style={{ width: `${a.pct.other}%`, backgroundColor: WAF_COLORS.skip }} />
+                          </div>
+                        </td>
+                        <td className="px-2 py-1.5 print:py-1 text-right font-mono text-cf-gray-600 text-[11px]">{formatNumber(a.total)}</td>
+                        <td className="px-2 py-1.5 print:py-1 text-right font-mono text-[11px] text-red-700">{formatNumber(a.block)}</td>
+                        <td className="px-2 py-1.5 print:py-1 text-right font-mono text-[11px] text-amber-700">{formatNumber(a.challenge)}</td>
+                        <td className="px-2 py-1.5 print:py-1 text-right font-mono text-[11px] text-blue-700">{formatNumber(a.log)}</td>
+                        <td className="px-2 py-1.5 print:py-1 text-right font-mono text-[11px] text-cf-gray-500">{formatNumber(a.other)}</td>
+                        <td className="px-3 py-1.5 print:py-1 text-right font-mono font-bold text-[11px]"
+                          style={{ color: blockPct >= 80 ? "#EF4444" : blockPct >= 50 ? "#F59E0B" : "#10B981" }}>
+                          {blockPct}%
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -108,9 +137,9 @@ function RuleTable({
 }) {
   if (rules.length === 0) return null;
   return (
-    <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: 360 }}>
+    <div className="overflow-x-auto overflow-y-auto max-h-[360px] print:max-h-none print:overflow-visible">
       <table className="w-full text-xs">
-        <thead className="sticky top-0">
+        <thead className="sticky top-0 print:static">
           <tr className="bg-cf-gray-50 text-cf-gray-500 uppercase tracking-wide text-[10px]">
             <th className="px-4 py-2.5 text-left font-semibold w-8">#</th>
             <th className="px-4 py-2.5 text-left font-semibold">Rule Name / Description</th>
@@ -150,7 +179,12 @@ function RuleTable({
 }
 
 export default function WafSection({ data }: { data: AppSecData }) {
-  const { wafTimeSeries, wafTopRules, wafTopCountries, wafTopPaths, wafManagedRules } = data;
+  const { wafTimeSeries, wafTopRules, wafTopCountries, wafTopPaths } = data;
+
+  // The ruleset list does not identify enabled managed deployments or reliably distinguish every entrypoint.
+  // A failed analytics query is "unavailable", not zero events.
+  const eventsUnavailable = Boolean(data.errors?.wafSeries);
+  const ev = (n: number) => (eventsUnavailable ? "Unavailable" : formatNumber(n));
 
   // Total = ALL actions (block + challenge + managed_challenge + log + skip)
   const totalWafEvents = wafTimeSeries.reduce(
@@ -244,32 +278,32 @@ export default function WafSection({ data }: { data: AppSecData }) {
       <div className="grid grid-cols-2 lg:grid-cols-5 gap-4 mb-4">
         <StatCard
           title="WAF Events"
-          value={formatNumber(totalWafEvents)}
+          value={ev(totalWafEvents)}
           subtitle={`All actions (${data.meta?.periodLabel ?? "30-Day"} period)`}
           color="orange"
         />
         <StatCard
           title="Blocked"
-          value={formatNumber(totalBlocked)}
+          value={ev(totalBlocked)}
           subtitle="Hard block action"
           color="red"
         />
         <StatCard
           title="Challenged"
-          value={formatNumber(totalChallenged)}
+          value={ev(totalChallenged)}
           subtitle="Managed / JS challenge"
           color="purple"
         />
         <StatCard
           title="Skipped"
-          value={formatNumber(totalSkipped)}
-          subtitle={`Logged: ${formatNumber(totalLogged)}`}
+          value={ev(totalSkipped)}
+          subtitle={eventsUnavailable ? "Event data could not be read" : `Logged: ${formatNumber(totalLogged)}`}
           color="teal"
         />
         <StatCard
-          title="Active Rulesets"
-          value={wafManagedRules.filter((r) => r.enabled).length}
-          subtitle={`of ${wafManagedRules.length} rulesets`}
+          title="Managed WAF Deployment"
+          value="Not verified"
+          subtitle="Ruleset list alone does not establish deployment"
           color="teal"
         />
       </div>

@@ -33,6 +33,18 @@ function Badge({ value, label }: { value: OnOff; label: string }) {
   );
 }
 
+function ValuePill({ value, label }: { value: string | number | null | undefined; label: string }) {
+  const text = value === null || value === undefined || value === "" ? "N/A" : String(value);
+  return (
+    <div className="flex items-center justify-between py-2 border-b border-cf-gray-50 last:border-0">
+      <span className="text-xs text-cf-gray-600">{label}</span>
+      <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-semibold bg-cf-gray-100 text-cf-navy border border-cf-gray-200">
+        {text}
+      </span>
+    </div>
+  );
+}
+
 export default function ZoneSettingsSection({ data }: Props) {
   const s = data.zoneSettings ?? {};
 
@@ -97,8 +109,8 @@ export default function ZoneSettingsSection({ data }: Props) {
             <Badge value={s["hotlink_protection"] as OnOff} label="Hotlink Protection" />
             <Badge value={s["server_side_exclude"] as OnOff} label="Server Side Excludes" />
             <Badge value={s["waf"] as OnOff} label="WAF (Legacy)" />
-            <Badge value={s["security_level"] as OnOff} label={`Security Level: ${s["security_level"] ?? "N/A"}`} />
-            <Badge value={s["challenge_ttl"] as OnOff} label={`Challenge TTL: ${s["challenge_ttl"] ?? "N/A"}s`} />
+            <ValuePill value={s["security_level"] as string | undefined} label="Security Level" />
+            <ValuePill value={s["challenge_ttl"] != null ? `${s["challenge_ttl"]}s` : "N/A"} label="Challenge TTL" />
             <Badge value={s["privacy_pass"] as OnOff} label="Privacy Pass Support" />
 
             {/* HSTS */}
@@ -130,7 +142,7 @@ export default function ZoneSettingsSection({ data }: Props) {
             <Badge value={s["early_hints"] as OnOff} label="Early Hints (103)" />
             <Badge value={s["brotli"] as OnOff} label="Brotli Compression" />
             <Badge value={s["rocket_loader"] as OnOff} label="Rocket Loader" />
-            <Badge value={(s["polish"] as string) || "off"} label={`Polish: ${s["polish"] ?? "off"}`} />
+            <ValuePill value={(s["polish"] as string) || "off"} label="Polish" />
             <Badge value={s["webp"] as OnOff} label="WebP Conversion" />
             <Badge value={s["mirage"] as OnOff} label="Mirage (Mobile Images)" />
           </div>
@@ -147,7 +159,7 @@ export default function ZoneSettingsSection({ data }: Props) {
             <Badge value={s["development_mode"] as OnOff} label="Development Mode" />
             <Badge value={s["automatic_https_rewrites"] as OnOff} label="Auto HTTPS Rewrites" />
             <Badge value={s["opportunistic_encryption"] as OnOff} label="Opportunistic Encryption" />
-            <Badge value={s["pseudo_ipv4"] as OnOff} label={`Pseudo IPv4: ${s["pseudo_ipv4"] ?? "off"}`} />
+            <ValuePill value={(s["pseudo_ipv4"] as string) || "off"} label="Pseudo IPv4" />
           </div>
         </div>
       </div>

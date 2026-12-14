@@ -14,7 +14,7 @@
 export const ZERO_WIRE_FEED = "https://radar.cloudflare.com/zero-wire/feed";
 const MAX_FEED_BYTES = 1_500_000;
 const TIMEOUT_MS = 8_000;
-const MAX_ITEMS = 3;
+const MAX_ITEMS = 5;
 const CACHE_TTL_MS = 5 * 60_000; // the feed itself is served with max-age=300
 
 export interface RadarBriefing {
@@ -89,30 +89,39 @@ const CVE = /CVE-\d{4}-\d{4,}/g;
 /** Parses the RSS feed. Pure and synchronous so it can be tested without a network. */
 export function parseZeroWire(xml: string): RadarBriefing[] {
   const items = [...xml.matchAll(/<item>([\s\S]*?)<\/item>/g)].map(m => m[1]);
-  const out: RadarBriefing[] = [];
+  const out: { briefing: RadarBriefing; publishedAt: number }[] = [];
   for (const item of items) {
     const title = plain(cdata(tag(item, "title")), 140);
     const url = safeRadarLink(cdata(tag(item, "link")));
-    const published = isoDate(tag(item, "pubDate"));
+    const date = tag(item, "pubDate");
+    const published = isoDate(date);
     if (!title || !url || !published) continue;
     const body = cdata(tag(item, "content:encoded"));
     const label = plain(body.match(/<p><strong>([\s\S]*?)<\/strong>/)?.[1] ?? "", 60);
     const reviewed = body.match(/Last reviewed <time datetime="(\d{4}-\d{2}-\d{2})"/)?.[1] ?? null;
     const lead = body.match(/<\/p><p>([\s\S]*?)<\/p>/)?.[1] ?? "";
     const risk = plain(section(body, "Risk"), 420);
-    const action = plain(section(body, "Recommended action").match(/^\s*<p>([\s\S]*?)<\/p>/)?.[1] ?? section(body, "Recommended action"), 380);
+    const actionSection = section(body, "Recommended actions?");
+    const action = plain(actionSection.match(/^\s*<p>([\s\S]*?)<\/p>/)?.[1] ?? actionSection, 380);
     // The coverage section has a "Service status" part (about Cloudflare's own systems) and a "Product coverage"
     // part (what Cloudflare products do for a customer). Only the second is useful here.
     const productCoverage = section(body, "Cloudflare coverage").match(/<h3>Product coverage<\/h3>\s*<p>([\s\S]*?)<\/p>/i)?.[1] ?? "";
-    const coverage = plain(productCoverage, 380);
+    // Preserve qualifying language (such as traffic scope and "does not fix") rather than clipping it mid-sentence.
+    const coverageText = plain(productCoverage, 801);
+    const coverage = coverageText.length > 800 ? "See the Zero Wire briefing for Cloudflare’s full coverage statement and limitations." : coverageText;
     const tags = [...item.matchAll(/<category[^>]*>([\s\S]*?)<\/category>/g)].map(m => plain(m[1], 30)).filter(Boolean).slice(0, 6);
     // The briefing's own "CVE records" list is the precise answer. The body also mentions related flaws (the React
     // briefing cites a separate Next.js image CVE), so the body alone would mislabel the briefing.
     const records = body.match(/<h3>CVE records?<\/h3>([\s\S]*?)(?=<h3>|<p><a href="https:\/\/radar)/i)?.[1] ?? "";
     const cves = [...new Set((records || `${title} ${plain(cdata(tag(item, "description")), 600)}`).match(CVE) ?? [])].slice(0, 4);
-    out.push({ title, label, summary: plain(lead, 300) || risk, action, coverage, cves, tags, published, reviewed, url });
+    out.push({ publishedAt: Date.parse(date), briefing: { title, label, summary: plain(lead, 300) || risk, action, coverage, cves, tags, published, reviewed, url } });
   }
-  return out.sort((a, b) => b.published.localeCompare(a.published));
+  const seen = new Set<string>();
+  return out.sort((a, b) => b.publishedAt - a.publishedAt).flatMap(({ briefing }) => {
+    if (seen.has(briefing.url)) return [];
+    seen.add(briefing.url);
+    return [briefing];
+  });
 }
 
 // ─── Fetch (cached per isolate) ───────────────────────────────────────────────

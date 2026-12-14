@@ -240,7 +240,8 @@ export async function runSchedule(
       execSnapshot = pack.snapshot; execProduct = product;
       // Radar runs alongside the models and can never fail the report: it returns an explicit "unavailable".
       const [summary, news] = await Promise.all([buildExecutiveSummary(env, pack.pack, isPoc), fetchRadarBriefings()]);
-      execSummary = summary; radar = news;
+      // Keep the email digest compact; the on-demand AppSec report shows five.
+      execSummary = summary; radar = news.ok ? { ...news, briefings: news.briefings.slice(0, 3) } : news;
       aiSummary = execSummaryParagraphs(execSummary);
     };
 

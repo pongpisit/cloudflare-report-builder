@@ -4,7 +4,7 @@
  */
 import ExecSummarySections, { embeddedExecSummary } from "../components/ExecSummarySections";
 import RadarNews, { type RadarNewsPayload } from "../components/RadarNews";
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 import {
   Printer, RefreshCw, Shield, Clock, Globe, User,
   Loader2, CheckCircle, AlertCircle, Sparkles, FileText,
@@ -41,11 +41,21 @@ import AiSecuritySection from "./sections/AiSecuritySection";
 import RulesSection from "./sections/RulesSection";
 import cfLogo from "../assets/cf-logo";
 
+const compactCount = (n: number | null | undefined): string =>
+  typeof n !== "number" || !Number.isFinite(n) ? "Unavailable"
+    : n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(0)}K` : String(n);
+const percentLabel = (n: number | null | undefined): string =>
+  typeof n !== "number" || !Number.isFinite(n) ? "Unavailable" : `${Number(n.toFixed(1))}%`;
+
 interface Props {
   data: AppSecData;
   input: ReportInput;
   onReset: () => void;
   userEmail?: string | null;
+}
+
+function ReportEntry({ id, title, children }: { id: string; title?: string; children: ReactNode }) {
+  return <div id={id} data-report-entry data-report-title={title} tabIndex={-1} className="scroll-mt-24 empty:hidden">{children}</div>;
 }
 
 export default function ReportPage({ data, input, onReset, userEmail }: Props) {
@@ -57,6 +67,28 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
   const [radar, setRadar] = useState<RadarNewsPayload | undefined>(undefined);
   const [htmlExporting, setHtmlExporting] = useState(false);
   const [auditSaved, setAuditSaved] = useState<string | null>(null); // key of saved report
+  const reportRef = useRef<HTMLDivElement>(null);
+  const [contents, setContents] = useState<{ id: string; title: string }[]>([]);
+
+  useEffect(() => {
+    // Scheduled attachments already carry their own document title.
+    if ((window as { __EMBEDDED_REPORT__?: unknown }).__EMBEDDED_REPORT__) return;
+    const previous = document.title;
+    document.title = `Application Security & Performance Report — ${data.meta.zoneName}`;
+    return () => { document.title = previous; };
+  }, [data.meta.zoneName]);
+
+  // Some sections return null depending on the data. Build the contents from
+  // the rendered headings, rather than duplicating their availability rules.
+  useLayoutEffect(() => {
+    const entries = Array.from(reportRef.current?.querySelectorAll<HTMLElement>("[data-report-entry]") ?? [])
+      .flatMap(node => {
+        const heading = node.querySelector("h2");
+        const title = node.dataset.reportTitle ?? heading?.textContent?.trim();
+        return heading && title ? [{ id: node.id, title }] : [];
+      });
+    setContents(entries);
+  }, [data, input.isPoc, radar]);
 
   // Report framing: POC (default) shows recommendations, cost/sizing
   // calculator, and "Proof-of-Concept"/"POC" wording. Unchecked = neutral
@@ -123,8 +155,8 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
   const dateRange = `${formatDate(data.meta.since)} – ${formatDate(data.meta.until)}`;
   // Use meta.days as the single authoritative source for the period count.
   // meta.days is set by the backend from the validated input — always correct.
-  const days = data.meta.days ?? input.days ?? 30;
-  const periodLabel = data.meta.periodLabel ?? (days === 1 ? "1-Day" : `${days}-Day`);
+  const days = data.meta.days ?? input.days;
+  const periodLabel = data.meta.periodLabel ?? (days ? (days === 1 ? "1-Day" : `${days}-Day`) : "Selected-Period");
 
   const reportNoun = isPoc ? "POC Report" : "Security Report";
   const coverBadge = isPoc ? `${periodLabel} Proof-of-Concept Report` : `${periodLabel} Security Assessment Report`;
@@ -188,7 +220,7 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
       </div>
 
       {/* ── Report Content ────────────────────────────────────────────────── */}
-      <div id="report-content" className="max-w-5xl mx-auto px-4 py-6 print:px-0 print:py-0 space-y-6 print:space-y-0">
+      <div id="report-content" ref={reportRef} className="max-w-5xl mx-auto px-4 py-6 print:px-0 print:py-0 space-y-6 print:space-y-0">
 
         {/* ══════════════════════════════════════════════════════════════════
             COVER PAGE — A4-proportioned on screen, full-page on print
@@ -317,70 +349,21 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
           </div>
         </div>
 
-        {/* ══════════════════════════════════════════════════════════════════
-            TABLE OF CONTENTS (print only)
-        ══════════════════════════════════════════════════════════════════ */}
-        <div className="hidden print-toc bg-white px-14 py-16">
-          <div className="flex items-center gap-3 mb-10">
-            <div className="w-10 h-10 bg-cf-orange rounded-lg flex items-center justify-center">
-              <FileText size={20} className="text-white" />
-            </div>
-            <h2 className="text-2xl font-bold text-cf-navy">Table of Contents</h2>
-          </div>
-          <div className="space-y-3 text-[11pt]">
-            {[
-              // ── Executive Summary ────────────────────────────────────────
-              ["1.", "Executive Summary", "3"],
-              // ── Traffic Overview ─────────────────────────────────────────
-              ["2.", "Traffic Overview", "4"],
-              ["3.", "Geographic Distribution", "5"],
-              ["4.", "Visitor Analytics", "7"],
-              ["5.", "Performance Metrics (TTFB)", "9"],
-              // ── Security ─────────────────────────────────────────────────
-              ["6.", "Security Posture Score & Request Flow", "11"],
-              ["7.", "Web Application Firewall (WAF)", "13"],
-              ["8.", "Security Rules (Custom WAF & Rate Limiting)", "15"],
-              ["9.", "DDoS & Bot Management", "17"],
-              ["9a.", "AI Crawlers & Bots", "18"],
-              ["9b.", "Threat Intelligence", "19"],
-              ["10.", "Enterprise Security Intelligence", "19"],
-              ["11.", "API Traffic & API Shield", "21"],
-              ["11a.", "Suspicious Activity", "22"],
-              ["11b.", "AI Security for Apps", "22"],
-              // ── CDN & Delivery ────────────────────────────────────────────
-              ["12.", "CDN & Cache Performance", "23"],
-              ["13.", "Content Analysis", "25"],
-              ["14.", "Traffic Sources", "26"],
-              ["15.", "Speed Optimization", "27"],
-              // ── Network & DNS ─────────────────────────────────────────────
-              ["16.", "DNS Summary", "29"],
-              // ── Posture & Email ────────────────────────────────────────────
-              ["17.", "Security Posture & Certificates", "31"],
-              ["18.", "Email Security (DMARC / SPF / DKIM)", "33"],
-              ["19.", "Zone Settings Audit", "35"],
-              // ── Value & Recommendations ────────────────────────────────────
-              ...(isPoc ? [
-                ["20.", "Cost Savings Analysis", "37"],
-                ["21.", "Security Recommendations", "38"],
-              ] : []),
-            ].map(([num, title, page]) => (
-              <div key={title} className="flex items-baseline gap-2 py-2 border-b border-cf-gray-100">
-                <span className="text-cf-gray-400 w-6 flex-shrink-0">{num}</span>
-                <span className="flex-1 font-medium text-cf-navy">{title}</span>
-                <span className="text-cf-gray-400 flex-shrink-0">{page}</span>
-              </div>
-            ))}
-          </div>
-          <div className="mt-16 text-[9pt] text-cf-gray-400">
-            <p>This report is generated from Cloudflare Zone Analytics API data covering a 30-day window.</p>
-            <p className="mt-1">Data source: Cloudflare GraphQL Analytics API + Zone REST API · Confidential</p>
-          </div>
-        </div>
+        {/* Linked contents also works in script-free HTML snapshots and printed PDFs. */}
+        <nav aria-label="Report contents" className="bg-white rounded-2xl border border-cf-gray-200 p-6 print:rounded-none print:border-0 print:p-8 print:break-after-page">
+          <h2 className="text-lg font-bold text-cf-navy mb-3">Contents</h2>
+          <ol className="grid grid-cols-1 sm:grid-cols-2 gap-x-8 gap-y-2 text-sm print:grid-cols-2 print:text-[9pt]">
+            {contents.map(({ id, title }) => <li key={id}>
+              <a className="text-cf-navy underline decoration-cf-orange underline-offset-2 focus-visible:outline focus-visible:outline-2 focus-visible:outline-cf-orange" href={`#${id}`}>{title}</a>
+            </li>)}
+          </ol>
+          <p className="mt-4 text-xs text-cf-gray-500">Analysis period: {dateRange} · Cloudflare GraphQL Analytics and Zone REST APIs</p>
+        </nav>
 
         {/* ══════════════════════════════════════════════════════════════════
             EXECUTIVE SUMMARY
         ══════════════════════════════════════════════════════════════════ */}
-        <div className="bg-white rounded-2xl shadow-sm border border-cf-gray-200 p-6 print:rounded-none print:border-0 print:shadow-none print-exec-summary print:p-14">
+        <div id="report-executive-summary" data-report-entry tabIndex={-1} className="scroll-mt-24 bg-white rounded-2xl shadow-sm border border-cf-gray-200 p-6 print:rounded-none print:border-0 print:shadow-none print-exec-summary print:p-14">
           <div className="flex items-center justify-between mb-6 print:mb-10">
             <div className="flex items-center gap-3">
               <div className="w-8 h-8 bg-cf-orange rounded-lg flex items-center justify-center print:w-12 print:h-12">
@@ -458,22 +441,19 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
             </div>
           )}
 
-          {!embeddedSummary && <RadarNews radar={radar} />}
-
           {/* Key metrics strip — visible in print exec summary */}
-          <div className="hidden print:grid print:grid-cols-3 print:gap-6 print:mt-10 print:pt-8 print:border-t print:border-cf-gray-200">
-            <div className="text-center">
-              <p className="text-3xl font-bold text-cf-navy">{data.summary.totalRequests >= 1e6 ? `${(data.summary.totalRequests / 1e6).toFixed(1)}M` : data.summary.totalRequests >= 1e3 ? `${(data.summary.totalRequests / 1e3).toFixed(0)}K` : data.summary.totalRequests}</p>
-              <p className="text-[9pt] text-cf-gray-500 mt-1 uppercase tracking-wide">Total Requests</p>
-            </div>
-            <div className="text-center border-x border-cf-gray-200">
-              <p className="text-3xl font-bold text-red-600">{data.summary.totalThreatsBlocked >= 1e6 ? `${(data.summary.totalThreatsBlocked / 1e6).toFixed(1)}M` : data.summary.totalThreatsBlocked >= 1e3 ? `${(data.summary.totalThreatsBlocked / 1e3).toFixed(0)}K` : data.summary.totalThreatsBlocked}</p>
-              <p className="text-[9pt] text-cf-gray-500 mt-1 uppercase tracking-wide">Threats Blocked</p>
-            </div>
-            <div className="text-center">
-              <p className="text-3xl font-bold text-green-600">{data.summary.cacheBandwidthHitRatePct ?? data.summary.cacheHitRatePct}%</p>
-              <p className="text-[9pt] text-cf-gray-500 mt-1 uppercase tracking-wide">Cache Hit Rate</p>
-            </div>
+          <div data-testid="print-key-metrics" className="hidden print:grid print:grid-cols-4 print:gap-4 print:mt-10 print:pt-8 print:border-t print:border-cf-gray-200">
+            {[
+              { label: "Total requests", value: compactCount(data.summary.totalRequests), color: "text-cf-navy" },
+              { label: "Firewall block events", value: compactCount(data.summary.totalThreatsBlocked), color: "text-red-600" },
+              { label: "Request cache hit rate", value: percentLabel(data.summary.cacheHitRatePct), color: "text-green-600" },
+              { label: "Bandwidth cache hit rate", value: percentLabel(data.summary.cacheBandwidthHitRatePct), color: "text-green-600" },
+            ].map(({ label, value, color }) => (
+              <div key={label} className="text-center">
+                <p className={`text-3xl font-bold ${color}`}>{value}</p>
+                <p className="text-[9pt] text-cf-gray-500 mt-1 uppercase tracking-wide">{label}</p>
+              </div>
+            ))}
           </div>
         </div>
 
@@ -497,7 +477,7 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
             SECTION ORDER — Logical grouping by topic
 
             1. TRAFFIC OVERVIEW    — KPIs, geo, visitors, performance
-            2. SECURITY            — posture score + flow, WAF, DDoS/bot,
+            2. SECURITY            — security evidence, WAF, DDoS/bot,
                                      threat intel, enterprise ML intel
             3. CDN & DELIVERY      — cache, content types, traffic sources,
                                      speed optimisation
@@ -509,56 +489,57 @@ export default function ReportPage({ data, input, onReset, userEmail }: Props) {
         {/* ── 1. TRAFFIC OVERVIEW ────────────────────────────────────────── */}
         {/* KPI row, horizon chart, geographic distribution, visitor         */}
         {/* analytics (device / browser / hostname), TTFB performance        */}
-        <OverviewSection data={data} />
-        <GeoMapSection data={data} />
-        <VisitorAnalyticsSection data={data} />
-        <PerformanceSection data={data} />
+        <ReportEntry id="report-overview"><OverviewSection data={data} /></ReportEntry>
+        <ReportEntry id="report-geography"><GeoMapSection data={data} /></ReportEntry>
+        <ReportEntry id="report-visitors"><VisitorAnalyticsSection data={data} /></ReportEntry>
+        <ReportEntry id="report-performance"><PerformanceSection data={data} /></ReportEntry>
 
         {/* ── 2. SECURITY ────────────────────────────────────────────────── */}
         {/* Security posture radar + request flow Sankey, WAF rules/events,  */}
         {/* DDoS mitigation + bot management, top threat IPs/ASNs,           */}
         {/* enterprise ML attack score + security events by service          */}
-        <SecurityScoreSection data={data} />
-        <WafSection data={data} />
-        <RulesSection data={data} />
-        <DDoSBotSection data={data} />
-        <AiCrawlerSection data={data} />
-        <ThreatIntelSection data={data} />
-        <EnterpriseIntelSection data={data} />
-        <ApiShieldSection data={data} />
-        <SuspiciousActivitySection data={data} />
-        <AiSecuritySection data={data} />
+        <ReportEntry id="report-security-score"><SecurityScoreSection data={data} /></ReportEntry>
+        <ReportEntry id="report-waf"><WafSection data={data} /></ReportEntry>
+        <ReportEntry id="report-rules"><RulesSection data={data} /></ReportEntry>
+        <ReportEntry id="report-radar-news"><RadarNews radar={radar} /></ReportEntry>
+        <ReportEntry id="report-ddos-bots" title="DDoS Protection & Bot Management"><DDoSBotSection data={data} /></ReportEntry>
+        <ReportEntry id="report-ai-crawlers"><AiCrawlerSection data={data} /></ReportEntry>
+        <ReportEntry id="report-threat-intelligence"><ThreatIntelSection data={data} /></ReportEntry>
+        <ReportEntry id="report-enterprise-intelligence"><EnterpriseIntelSection data={data} /></ReportEntry>
+        <ReportEntry id="report-api-shield"><ApiShieldSection data={data} /></ReportEntry>
+        <ReportEntry id="report-suspicious-activity"><SuspiciousActivitySection data={data} /></ReportEntry>
+        <ReportEntry id="report-ai-security"><AiSecuritySection data={data} /></ReportEntry>
 
         {/* ── 3. CDN & DELIVERY ──────────────────────────────────────────── */}
         {/* Cache hit rate, bandwidth savings, content-type breakdown,       */}
         {/* traffic sources (referrers, methods), speed optimisations        */}
-        <CacheCdnSection data={data} />
-        <ContentAnalysisSection data={data} />
-        <TrafficSourcesSection data={data} />
-        <SpeedOptimizationSection data={data} />
+        <ReportEntry id="report-cache"><CacheCdnSection data={data} /></ReportEntry>
+        <ReportEntry id="report-content-analysis"><ContentAnalysisSection data={data} /></ReportEntry>
+        <ReportEntry id="report-traffic-sources"><TrafficSourcesSection data={data} /></ReportEntry>
+        <ReportEntry id="report-speed"><SpeedOptimizationSection data={data} /></ReportEntry>
 
         {/* ── 4. NETWORK & DNS ───────────────────────────────────────────── */}
         {/* DNS record inventory, proxied vs DNS-only, query analytics       */}
-        <DnsSummarySection data={data} />
+        <ReportEntry id="report-dns"><DnsSummarySection data={data} /></ReportEntry>
 
         {/* ── 5. POSTURE & EMAIL ─────────────────────────────────────────── */}
         {/* TLS / cert health, detection tools, zone settings audit,         */}
         {/* DMARC / SPF / DKIM posture, MX routing, Cloudflare Email Security */}
-        <SecurityPostureSection data={data} />
-        <EmailSecuritySection data={data} />
-        <ZoneSettingsSection data={data} />
+        <ReportEntry id="report-security-posture"><SecurityPostureSection data={data} /></ReportEntry>
+        <ReportEntry id="report-email-security"><EmailSecuritySection data={data} /></ReportEntry>
+        <ReportEntry id="report-zone-settings"><ZoneSettingsSection data={data} /></ReportEntry>
 
         {/* ── 6. VALUE & RECOMMENDATIONS ─────────────────────────────────── */}
         {/* AWS vs Cloudflare cost comparison, bandwidth ROI, action items   */}
         {/* Only shown for POC reports — hidden for neutral assessment reports */}
-        {isPoc && <CostSavingsSection data={data} />}
-        {isPoc && <RecommendationsSection data={data} />}
+        {isPoc && <ReportEntry id="report-cost-savings"><CostSavingsSection data={data} /></ReportEntry>}
+        {isPoc && <ReportEntry id="report-recommendations"><RecommendationsSection data={data} /></ReportEntry>}
 
         {/* ── Footer (screen only) ─────────────────────────────────────── */}
         <div className="print:hidden border-t border-cf-gray-200 pt-6 text-center text-xs text-cf-gray-400 pb-8">
           <p>
             Cloudflare {reportNoun} · Generated {generatedAt} ·{" "}
-            Data source: Cloudflare Zone Analytics API (30-day window)
+            Data source: Cloudflare Zone Analytics API · Analysis period: {dateRange}
           </p>
           <p className="mt-1">
             This report is confidential and intended for authorized recipients only.

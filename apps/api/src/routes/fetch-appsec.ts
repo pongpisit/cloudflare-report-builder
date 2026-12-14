@@ -24,8 +24,6 @@ import {
   fetchCacheStatusBreakdown,
   fetchTlsVersionBreakdown,
   fetchTlsKeyExchangeBreakdown,
-  isPqcKeyExchangeGroup,
-  isUnknownKeyExchangeGroup,
   fetchHttpProtocolBreakdown,
   fetchDdosTimeSeries,
   fetchDdosVectors,
@@ -89,8 +87,11 @@ import {
   fetchAiCrawlerTopPaths,
   fetchAiReferralTraffic,
   customDateRange,
+  formatAiCrawlerShare,
+  type DnsRecordSummary,
   type ReportPeriod,
 } from "../services/cf-graphql";
+import { summarizeVisitorPqc } from "../../../../shared/pqc";
 import {
   getApiShieldOperations,
   getApiShieldSchemas,
@@ -172,9 +173,15 @@ function validateInput(body: unknown):
 function transformCerts(certPacks: CfCertPack[]): CertificateInfo[] {
   const now = Date.now();
   return certPacks.map((pack) => {
-    const firstCert = pack.certificates?.[0];
-    const expiresOn = firstCert?.expires_on ?? "";
-    const expiryMs = expiresOn ? new Date(expiresOn).getTime() : 0;
+    // A pack can hold several certificates (e.g. ECDSA + RSA) with different
+    // expiry dates; report the earliest so a sooner expiry is not hidden
+    // behind whichever certificate happened to be listed first.
+    const dated = (pack.certificates ?? [])
+      .map((c) => ({ on: c.expires_on ?? "", ms: c.expires_on ? new Date(c.expires_on).getTime() : NaN }))
+      .filter((c) => Number.isFinite(c.ms))
+      .sort((a, b) => a.ms - b.ms);
+    const expiresOn = dated[0]?.on ?? "";
+    const expiryMs = dated[0]?.ms ?? 0;
     const daysUntilExpiry = expiryMs
       ? Math.ceil((expiryMs - now) / (1000 * 60 * 60 * 24))
       : -1;
@@ -327,6 +334,13 @@ export async function generateAppsecData(input: {
 
   // ── 1. REST config (parallel) ───────────────────────────────────────────────
   const config = await fetchAppSecConfig(token, zoneId);
+  const legacyRateLimitsUnavailable = Boolean(config.rateLimitRulesUnavailable);
+  if (legacyRateLimitsUnavailable) {
+    errors.rateLimitRules = "Legacy rate limiting rules unavailable";
+  }
+  if (config.ciphersUnavailable) {
+    errors.cipherSuites = "Cipher suites setting unavailable";
+  }
 
   // Zone name fallback
   const zoneName = config.zone?.name ?? zoneId;
@@ -484,7 +498,7 @@ export async function generateAppsecData(input: {
     // Phase 4
     fetchContentTypeBreakdown(token, zoneId, sinceTs, untilTs, 15),
     // Phase 5
-    fetchTopReferrers(token, zoneId, sinceTs, untilTs, 20),
+    fetchTopReferrers(token, zoneId, sinceTs, untilTs, 20, config.zone?.name),
     fetchTopHttpHostnames(token, zoneId, sinceTs, untilTs, 50),
     // DNS
     fetchDnsRecordSummary(token, zoneId),
@@ -593,7 +607,7 @@ export async function generateAppsecData(input: {
   // Phase 4
   const contentTypeRaw = safeGet(contentTypeR, "contentType", []);
   // Phase 5
-  const topReferrersRaw = safeGet(topReferrersR, "topReferrers", { topHosts: [], categoryTotals: { direct: 0, search: 0, social: 0, referral: 0 } });
+  const topReferrersRaw = safeGet(topReferrersR, "topReferrers", { topHosts: [], categoryTotals: { direct: 0, same_zone: 0, search: 0, social: 0, referral: 0 } });
   const topHttpHostnames = safeGet(topHttpHostnamesR, "topHttpHostnames", []);
   // Enterprise POC
   const wafScoreAllTraffic = safeGet(wafScoreAllTrafficR, "wafScoreAllTraffic", []);
@@ -837,9 +851,7 @@ export async function generateAppsecData(input: {
   const aiReferralTraffic      = safeGet(aiReferralTrafficR,  "aiReferralTraffic",  []);
 
   // DNS
-  const dnsRecordSummary = safeGet(dnsRecordSummaryR, "dnsRecordSummary", {
-    totalRecords: 0, proxiedCount: 0, dnsOnlyCount: 0, byType: [],
-  });
+  const dnsRecordSummary = safeGet<DnsRecordSummary | undefined>(dnsRecordSummaryR, "dnsRecordSummary", undefined);
   const dnsQueryTypeBreakdown = safeGet(dnsQueryTypeR, "dnsQueryType", []);
   const dnsQueryTimeSeries = safeGet(dnsQueryTimeSeriesR, "dnsQueryTimeSeries", []);
   const dnsTopHostnames = safeGet(dnsTopHostnamesR, "dnsTopHostnames", []);
@@ -851,10 +863,14 @@ export async function generateAppsecData(input: {
   const totalCachedBytes = httpSeries.reduce((s, d) => s + d.cachedBytes, 0);
   const totalThreats = httpSeries.reduce((s, d) => s + d.threats, 0);
 
-  const totalWafBlocked = wafSeries.reduce(
-    (s, d) => s + d.block + d.challenge + d.managed_challenge,
-    0
-  );
+  // Security events by what actually happened to the request. "Blocked" is the
+  // block action only; challenges are counted separately and never labelled
+  // blocked. DDoS events live in the same firewall-events dataset (source
+  // l7ddos), so adding them on top of these totals would count them twice.
+  const totalWafBlockedOnly = wafSeries.reduce((s, d) => s + d.block, 0);
+  const totalWafChallenged = wafSeries.reduce((s, d) => s + d.challenge + d.managed_challenge, 0);
+  // Blocked + challenged, for volume-based recommendations below.
+  const totalWafBlocked = totalWafBlockedOnly + totalWafChallenged;
   const totalDdosMitigated = ddosSeries.reduce((s, d) => s + d.mitigated, 0);
 
   // Cache hit rate (request-based: % of requests served from cache)
@@ -905,44 +921,16 @@ export async function generateAppsecData(input: {
     pct: tlsTotal > 0 ? Math.round((r.requests / tlsTotal) * 100) : 0,
   }));
 
-  // ── 6b. Post-Quantum Cryptography (PQC) key exchange adoption ────────────────
-  // Hybrid PQC groups (X25519MLKEM768 / X25519Kyber768Draft00) combine a
-  // classical ECDH exchange with a quantum-resistant KEM. Cloudflare enables
-  // these on the edge by default — adoption reflects client (browser) support.
-  //
-  // IMPORTANT: Cloudflare reports the literal group "UNK" for requests where
-  // no key exchange group applies at all (plaintext HTTP, TLS 1.2 static/
-  // non-ephemeral ciphers, resumed sessions). That bucket is real but NOT
-  // relevant to PQC adoption — including it in the denominator understates
-  // adoption and clutters the breakdown with an unexplained "UNK" label.
-  // We compute the adoption rate against the "applicable" subset (requests
-  // that negotiated a real key exchange group) and separately report what
-  // fraction of traffic even had one.
-  const tlsKeyExchangeTotal = tlsKeyExchange.reduce((s, r) => s + r.requests, 0);
-  const tlsKeyExchangeUnknownRequests = tlsKeyExchange
-    .filter((r) => isUnknownKeyExchangeGroup(r.group))
-    .reduce((s, r) => s + r.requests, 0);
-  const tlsKeyExchangeApplicableTotal = tlsKeyExchangeTotal - tlsKeyExchangeUnknownRequests;
-
-  const tlsKeyExchangeBreakdown = tlsKeyExchange
-    .map((r) => ({
-      group: r.group,
-      requests: r.requests,
-      pct: tlsKeyExchangeTotal > 0 ? Math.round((r.requests / tlsKeyExchangeTotal) * 1000) / 10 : 0,
-      isPqc: isPqcKeyExchangeGroup(r.group),
-      isUnknown: isUnknownKeyExchangeGroup(r.group),
-    }))
-    .sort((a, b) => b.requests - a.requests);
-
-  const pqcRequests = tlsKeyExchangeBreakdown.filter((r) => r.isPqc).reduce((s, r) => s + r.requests, 0);
-  // Adoption rate among handshakes where a key exchange group actually applies.
-  const pqcAdoptionPct = tlsKeyExchangeApplicableTotal > 0
-    ? Math.round((pqcRequests / tlsKeyExchangeApplicableTotal) * 1000) / 10
-    : 0;
-  // What fraction of all traffic even negotiated a key exchange group (context metric).
-  const pqcApplicableCoveragePct = tlsKeyExchangeTotal > 0
-    ? Math.round((tlsKeyExchangeApplicableTotal / tlsKeyExchangeTotal) * 1000) / 10
-    : 0;
+  // ── 6b. Visitor-to-Cloudflare Post-Quantum Cryptography (PQC) key exchange ──
+  // Uses `clientTLSKeyExchangeGroup` from HTTP request analytics (request-weighted,
+  // not distinct TLS handshakes). Keeps unavailable telemetry, requests with no
+  // recorded key exchange group, and observed 0% adoption distinct.
+  const pqcSummary = summarizeVisitorPqc(tlsKeyExchange, {
+    unavailable: tlsKeyExchangeR.status === "rejected",
+  });
+  const tlsKeyExchangeBreakdown = pqcSummary.breakdown;
+  const pqcAdoptionPct = pqcSummary.adoptionPct;
+  const pqcApplicableCoveragePct = pqcSummary.knownGroupCoveragePct;
 
    // ── 7. Bot score pie ──────────────────────────────────────────────────────────
    // Official Cloudflare bot score buckets (confirmed from dashboard):
@@ -1021,7 +1009,8 @@ export async function generateAppsecData(input: {
   const aiCrawlerSummary = {
     totalRequests: totalAiCrawlerRequests,
     totalBandwidthBytes: totalAiCrawlerBytes,
-    pctOfTotal: totalRequests > 0 ? Math.round((totalAiCrawlerRequests / totalRequests) * 1000) / 10 : 0,
+    // Keep the measured value unrounded so small nonzero shares stay nonzero.
+    pctOfTotal: totalRequests > 0 ? (totalAiCrawlerRequests / totalRequests) * 100 : 0,
     uniqueBots: aiCrawlerBots.length,
     topBot: aiCrawlerBots[0]?.botName ?? null,
     allowedRequests: aiAllowedRequests,
@@ -1047,13 +1036,14 @@ export async function generateAppsecData(input: {
     count: r.count,
   }));
 
+  // One entry per country, ranked by non-allow security events (not just blocks).
   const wafTopCountriesMapped = wafTopCountries.map((r) => ({
     country: r.country,
     countryName: r.country,
     count: r.count,
   }));
 
-  // Paths now include hostname for full URL display
+  // Paths now include hostname for full URL display (one row per URL; all actions folded)
   const wafTopPathsMapped = wafTopPaths.map((r) => ({
     host: r.host,
     path: r.path,
@@ -1323,16 +1313,20 @@ export async function generateAppsecData(input: {
 
   // ── TLS / HTTPS ──────────────────────────────────────────────────────────────
 
-  if (tlsMin && tlsMin !== "1.3") {
+  // Only a minimum below TLS 1.2 (1.0 or 1.1, deprecated by RFC 8996) is a
+  // finding. A minimum of 1.2 is a sound baseline: it must not raise a
+  // high-priority "upgrade to 1.3" item or a compliance claim, since raising
+  // it to 1.3 would cut off clients that only support TLS 1.2.
+  if (tlsMin === "1.0" || tlsMin === "1.1") {
     recommendations.push({
       priority: "high",
-      title: "Upgrade Minimum TLS to 1.3",
-      description: `Current minimum TLS is ${tlsMin}. TLS 1.0/1.1 are deprecated (RFC 8996) and vulnerable to BEAST, POODLE, and LUCKY13 attacks.`,
-      benefit: "Eliminates legacy cipher vulnerabilities, faster handshakes, meets PCI-DSS compliance",
+      title: "Raise Minimum TLS Version to 1.2",
+      description: `The minimum TLS version is ${tlsMin}. TLS 1.0 and 1.1 are deprecated by RFC 8996 and are no longer considered secure.`,
+      benefit: "Stops the edge from accepting deprecated protocol versions. Check client compatibility first, since very old clients may only support TLS 1.0 or 1.1.",
       ruleTemplate: {
         type: "config",
-        name: "Set Minimum TLS Version to 1.3",
-        description: "Update via: Security → Settings → Minimum TLS Version → TLS 1.3",
+        name: "Set Minimum TLS Version to 1.2",
+        description: "Update via: SSL/TLS → Edge Certificates → Minimum TLS Version → TLS 1.2",
         cfDocs: "ssl/edge-certificates/additional-options/minimum-tls/",
       },
     });
@@ -1374,11 +1368,16 @@ export async function generateAppsecData(input: {
     (c) => c.daysUntilExpiry >= 0 && c.daysUntilExpiry < 30
   );
   if (expiringSoon.length > 0) {
+    const n = expiringSoon.length;
+    const named = expiringSoon.slice(0, 5).map((c) => c.hosts[0] ?? c.id);
+    const more = n > named.length ? ` and ${n - named.length} more` : "";
     recommendations.push({
       priority: "high",
-      title: `Renew ${expiringSoon.length} Expiring Certificate${expiringSoon.length > 1 ? "s" : ""}`,
-      description: `${expiringSoon.length} certificate(s) expire within 30 days: ${expiringSoon.map((c) => c.hosts[0] ?? c.id).join(", ")}. Expired certs cause browser warnings and block access.`,
-      benefit: "Prevents service disruption, maintains user trust, avoids security warnings",
+      title: `${n} ${n === 1 ? "Certificate Expires" : "Certificates Expire"} Within 30 Days`,
+      // This report cannot tell whether another certificate, or an automatic
+      // renewal, will take over: do not infer that a replacement exists.
+      description: `${n} ${n === 1 ? "certificate expires" : "certificates expire"} within 30 days: ${named.join(", ")}${more}. This report does not confirm that a renewed or replacement certificate is in place, so verify each one. An expired certificate causes browser warnings and can block access.`,
+      benefit: "Confirming renewal in time avoids service disruption and browser security warnings",
     });
   }
 
@@ -1433,16 +1432,17 @@ export async function generateAppsecData(input: {
   // ── AI Crawlers ───────────────────────────────────────────────────────────────
 
   if (aiCrawlerSummary.totalRequests > 0) {
-    const mostlyBlocked = aiCrawlerSummary.blockedRequests > aiCrawlerSummary.allowedRequests
-      && aiCrawlerSummary.totalRequests > 0;
+    const statusTotal = aiCrawlerStatusRaw.reduce((sum, row) => sum + row.requests, 0);
+    const mostlyForbidden = aiCrawlerSummary.blockedRequests > statusTotal / 2;
+    const trafficShare = totalRequests > 0 ? ` (${formatAiCrawlerShare(aiCrawlerSummary.pctOfTotal)} of requests)` : "";
     recommendations.push({
-      priority: mostlyBlocked ? "low" : (aiCrawlerSummary.pctOfTotal > 5 ? "medium" : "low"),
-      title: mostlyBlocked
-        ? `AI Crawler Traffic Already Mostly Blocked (${aiCrawlerSummary.pctOfTotal}% of requests)`
-        : `Manage Generative AI Crawler Traffic (${aiCrawlerSummary.pctOfTotal}% of requests)`,
-      description: mostlyBlocked
-        ? `${aiCrawlerSummary.totalRequests.toLocaleString()} requests from ${aiCrawlerSummary.uniqueBots} AI crawler${aiCrawlerSummary.uniqueBots === 1 ? "" : "s"} (e.g. ${aiCrawlerSummary.topBot ?? "GPTBot"}) were detected, and most are already receiving non-2xx responses. Review the AI Crawl Control dashboard to confirm block rules match your content policy.`
-        : `Detected ${aiCrawlerSummary.totalRequests.toLocaleString()} requests from ${aiCrawlerSummary.uniqueBots} AI crawler${aiCrawlerSummary.uniqueBots === 1 ? "" : "s"} (e.g. ${aiCrawlerSummary.topBot ?? "GPTBot"}) training on or referencing site content, with no explicit allow/block policy detected. Use AI Crawl Control to allow, block, or (where available) charge per crawler.`,
+      priority: mostlyForbidden ? "low" : (aiCrawlerSummary.pctOfTotal > 5 ? "medium" : "low"),
+      title: mostlyForbidden
+        ? `Review AI Crawler Traffic Receiving HTTP 403${trafficShare}`
+        : `Manage Generative AI Crawler Traffic${trafficShare}`,
+      description: mostlyForbidden
+        ? `Most AI crawler responses recorded in this period were HTTP 403 (Forbidden). This does not identify the rule or system that returned the response. Review the AI Crawl Control dashboard to confirm your crawler policy.`
+        : `Detected ${aiCrawlerSummary.totalRequests.toLocaleString()} requests from ${aiCrawlerSummary.uniqueBots} AI crawler${aiCrawlerSummary.uniqueBots === 1 ? "" : "s"} (e.g. ${aiCrawlerSummary.topBot ?? "GPTBot"}), identified by user agent. This report does not check which AI crawler rules are configured. Use AI Crawl Control to review and allow, block, or (where available) charge per crawler.`,
       benefit: "Protects content from unauthorized AI training scraping while preserving visibility for approved crawlers (e.g. search-linked AI assistants)",
       ruleTemplate: {
         type: "config",
@@ -1460,7 +1460,7 @@ export async function generateAppsecData(input: {
     recommendations.push({
       priority: "medium",
       title: "Add WAF Custom Rule: Block Malicious User Agents",
-      description: `Detected high WAF block volume (${Math.round(totalWafBlocked / 1000)}K events). Add a custom rule to immediately block known malicious tools and scanners by user agent.`,
+      description: `Detected high WAF block and challenge volume (${Math.round(totalWafBlocked / 1000)}K events). Add a custom rule to immediately block known malicious tools and scanners by user agent.`,
       benefit: "Reduces noise in WAF logs, blocks automated attack tools before they hit managed rules",
       ruleTemplate: {
         type: "waf_custom",
@@ -1477,7 +1477,7 @@ export async function generateAppsecData(input: {
     recommendations.push({
       priority: "medium",
       title: "Enable WAF Attack Score Rule for Evasion Detection",
-      description: `High WAF block volume suggests attackers may be probing. Add a custom rule using cf.waf.score to catch modified payloads that evade managed rules.`,
+      description: `High WAF block and challenge volume suggests attackers may be probing. Add a custom rule using cf.waf.score to catch modified payloads that evade managed rules.`,
       benefit: "Detects fuzzing, encoding tricks, and payload mutations that bypass signature rules",
       ruleTemplate: {
         type: "waf_custom",
@@ -1492,7 +1492,8 @@ export async function generateAppsecData(input: {
 
   // ── Rate Limiting ─────────────────────────────────────────────────────────────
 
-  if (rateLimiting.total === 0 && !customRulesUnavailable) {
+  const rateLimitInventoryComplete = !customRulesUnavailable && !legacyRateLimitsUnavailable;
+  if (rateLimiting.total === 0 && rateLimitInventoryComplete) {
     recommendations.push({
       priority: "high",
       title: "Configure Rate Limiting on Login & API Endpoints",
@@ -1507,7 +1508,7 @@ export async function generateAppsecData(input: {
         cfDocs: "waf/rate-limiting-rules/",
       },
     });
-  } else if (rateLimiting.active < 3 && !customRulesUnavailable) {
+  } else if (rateLimiting.active < 3 && rateLimitInventoryComplete) {
     recommendations.push({
       priority: "low",
       title: "Expand Rate Limiting Coverage",
@@ -1665,16 +1666,16 @@ export async function generateAppsecData(input: {
   const mixedAuth = apiRiskLabels.find((r) => r.label === "cf-risk-mixed-auth");
   if ((missingAuth?.operationCount ?? 0) + (mixedAuth?.operationCount ?? 0) > 0) {
     recommendations.push({
-      priority: "high",
-      title: `${(missingAuth?.operationCount ?? 0) + (mixedAuth?.operationCount ?? 0)} Endpoint(s) with Missing or Inconsistent Authentication`,
-      description: `${missingAuth?.operationCount ?? 0} endpoint(s) have zero authenticated successful requests, and ${mixedAuth?.operationCount ?? 0} endpoint(s) show a mix of authenticated and unauthenticated successful requests — a possible broken-authentication vulnerability.`,
-      benefit: "Closes gaps where protected resources may be reachable without valid credentials",
+      priority: "medium",
+      title: "Review API Authentication Signals",
+      description: `Cloudflare flagged ${missingAuth?.operationCount ?? 0} endpoint(s) where no successful request carried a session identifier, and ${mixedAuth?.operationCount ?? 0} where only some did. This is a signal, not proof of a vulnerability: it depends on session identifiers being configured in API Shield, and public endpoints are legitimately unauthenticated. Confirm which of these endpoints are meant to require authentication.`,
+      benefit: "Highlights endpoints worth checking for gaps where protected resources may be reachable without valid credentials",
       ruleTemplate: {
         type: "waf_custom",
-        name: "Block Requests Missing the API Session Identifier",
+        name: "Log Requests Missing the API Session Identifier",
         expression: `(not cf.api_gateway.auth_id_present)`,
-        action: "block",
-        description: "Blocks requests lacking the configured API Shield session identifier. Scope with a host/path match to the affected endpoints.",
+        action: "log",
+        description: "Logs requests lacking the configured API Shield session identifier so you can review them before enforcing anything. Scope with a host/path match to endpoints that should require authentication.",
         cfDocs: "api-shield/security/authentication-posture/",
       },
     });
@@ -1693,13 +1694,15 @@ export async function generateAppsecData(input: {
   if (apiZombieEndpointsTotalCount > 0) {
     recommendations.push({
       priority: "medium",
-      title: `${apiZombieEndpointsTotalCount} Zombie API Endpoint(s) Detected`,
-      description: `${apiZombieEndpointsTotalCount} saved endpoint(s) have received no (or near-zero) traffic in 32+ days${apiZombieEndpoints.length > 0 ? ` (e.g. ${apiZombieEndpoints.slice(0, 3).map((e) => `${e.method} ${e.endpoint}`).join(", ")})` : ""}. Dormant/forgotten API surface area is a common target for attackers probing for unmaintained access paths.`,
-      benefit: "Shrinks the API attack surface by removing forgotten or deprecated endpoints",
+      title: apiZombieCountIsAuthoritative ? `${apiZombieEndpointsTotalCount} Endpoint(s) Labeled Zombie by Cloudflare` : "Review Possible Zombie Endpoints",
+      description: apiZombieCountIsAuthoritative
+        ? `Cloudflare labeled ${apiZombieEndpointsTotalCount} saved endpoint(s) as zombie. Confirm with the owning team whether each is unused or serves rare or seasonal traffic before treating it as removable.`
+        : `Cloudflare's zombie label count was unavailable. A sample of ${apiZombieEndpointsTotalCount} operations was flagged by a low-traffic heuristic, which can include active endpoints. Verify the label and usage with the owning team before making changes.`,
+      benefit: "Reviewing unused endpoints can shrink the API attack surface",
       ruleTemplate: {
         type: "config",
-        name: "Remove or Fallthrough-Block Zombie Endpoints",
-        description: "Review in Security → Web Assets → filter by cf-risk-zombie. Remove unused endpoints from Endpoint Management, or add a fallthrough rule to block traffic to removed endpoints.",
+        name: "Review Zombie Endpoints",
+        description: "Review in Security → Web Assets → filter by cf-risk-zombie. Confirm each endpoint is really unused before removing it from Endpoint Management or adding a fallthrough rule for it.",
         cfDocs: "api-shield/security/schema-validation/#add-validation-by-adding-a-fallthrough-rule",
       },
     });
@@ -1936,7 +1939,7 @@ export async function generateAppsecData(input: {
   }
 
   const loginLabel = apiUseCaseLabels.find((r) => r.label === "cf-log-in");
-  if (loginLabel && loginLabel.requests > 0 && rateLimiting.active === 0 && !customRulesUnavailable) {
+  if (loginLabel && loginLabel.requests > 0 && rateLimiting.active === 0 && rateLimitInventoryComplete) {
     recommendations.push({
       priority: "high",
       title: `Rate Limit Login Endpoint${loginLabel.operationCount === 1 ? "" : "s"} (${loginLabel.requests.toLocaleString()} requests observed)`,
@@ -1983,8 +1986,15 @@ export async function generateAppsecData(input: {
       // the exact (non-sampled) daily dataset. Using WAF firewall event counts (sampled) causes
       // blocked > total which breaks the Sankey flow diagram.
       totalThreats,
-      totalThreatsBlocked: totalWafBlocked + totalDdosMitigated,
-      uniqueVisitors: httpSeries.reduce((s, d) => s + d.unique, 0),
+      // Events whose action was "block" (includes blocked DDoS events; they are
+      // part of the same dataset, so they are not added again).
+      ...(wafSeriesR.status === "fulfilled" ? {
+        totalThreatsBlocked: totalWafBlockedOnly,
+        totalThreatsChallenged: totalWafChallenged,
+      } : {}),
+      // uniqueVisitors is deliberately omitted: Cloudflare has no period-level
+      // distinct-visitor figure for this window, and summing per-hour/per-day
+      // distinct counts would count the same visitor many times.
       totalBandwidthBytes: totalBytes,
       cachedBandwidthBytes: totalCachedBytes,
       cacheHitRatePct,
@@ -2025,10 +2035,14 @@ export async function generateAppsecData(input: {
     tlsVersionBreakdown,
     ddosAttackVectors,
 
-    // ── Post-Quantum Cryptography (PQC) Readiness ──
+    // ── Visitor-to-Cloudflare Post-Quantum Cryptography (PQC) key exchange ──
     tlsKeyExchangeBreakdown,
+    pqcStatus: pqcSummary.status,
     pqcAdoptionPct,
+    pqcMlkemPct: pqcSummary.mlkemPct,
+    pqcLegacyKyberPct: pqcSummary.legacyKyberPct,
     pqcApplicableCoveragePct,
+    pqcUnknownPct: pqcSummary.unknownGroupPct,
 
     // ── AI Crawl Control Analytics ──
     aiCrawlerTimeSeries,

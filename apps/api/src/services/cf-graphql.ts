@@ -449,7 +449,6 @@ export interface HttpDaySeries {
   cachedBytes: number;
   threats: number;
   pageViews: number;
-  unique: number;
 }
 
 export async function fetchHttpRequestsTimeSeries(
@@ -501,7 +500,6 @@ export async function fetchHttpRequestsTimeSeries(
     cachedBytes: d.sum.cachedBytes,
     threats: d.sum.threats,
     pageViews: d.sum.pageViews,
-    unique: 0, // not available in httpRequests1dGroups
   }));
 }
 
@@ -527,7 +525,6 @@ export async function fetchHttpRequestsHourly(
             orderBy: [datetime_ASC]
           ) {
             dimensions { timeslot: datetime }
-            uniq { uniques }
             sum {
               requests cachedRequests
               bytes cachedBytes threats pageViews
@@ -541,7 +538,6 @@ export async function fetchHttpRequestsHourly(
   const data = await gql<{
     httpRequests1hGroups: Array<{
       dimensions: { timeslot: string };
-      uniq: { uniques: number };
       sum: {
         requests: number;
         cachedRequests: number;
@@ -562,7 +558,6 @@ export async function fetchHttpRequestsHourly(
     cachedBytes: d.sum.cachedBytes,
     threats: d.sum.threats,
     pageViews: d.sum.pageViews,
-    unique: d.uniq?.uniques ?? 0,
   }));
 }
 
@@ -649,6 +644,23 @@ export interface WafDaySeries {
   skip: number;
 }
 
+/** Actual challenge actions, not challenge outcomes such as challenge_solved. */
+const CHALLENGE_ACTIONS = new Set(["challenge", "jschallenge", "legacychallenge", "interactivechallenge"]);
+const MITIGATING_ACTIONS = new Set(["block", "drop", "connectionclose", "managedchallenge", ...CHALLENGE_ACTIONS]);
+
+function firewallActionKey(action: string | null | undefined): string {
+  return (action ?? "").replace(/[-_]/g, "").toLowerCase();
+}
+
+/**
+ * Human text for an AI crawler share. Keep very small measured shares
+ * distinct from zero, and avoid fabricating a share without a denominator.
+ */
+export function formatAiCrawlerShare(pct: number): string {
+  if (pct > 0 && pct < 0.01) return "less than 0.01%";
+  return `${Number(pct.toFixed(pct < 0.1 ? 2 : 1))}%`;
+}
+
 export async function fetchWafTimeSeries(
   token: string,
   zoneId: string,
@@ -656,12 +668,15 @@ export async function fetchWafTimeSeries(
   until: string
 ): Promise<WafDaySeries[]> {
   // 30 days × up to 5 action types = ~150 rows max needed
+  // Every action appears per day (block, challenge variants, log, skip, allow,
+  // bypass…), so a 200-row cap silently truncated the tail of 30-day windows.
+  const rangeVarType = since.includes("T") ? "Time!" : "Date!";
   const query = `
-    query WafTimeSeries($zoneTag: string!, $since: Date!, $until: Date!) {
+    query WafTimeSeries($zoneTag: string!, $since: ${rangeVarType}, $until: ${rangeVarType}) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
-            limit: 200
+            limit: 5000
             filter: { ${rangeFilterClause(since)} }
             orderBy: [date_ASC]
           ) {
@@ -688,10 +703,10 @@ export async function fetchWafTimeSeries(
       byDate.set(date, { date, block: 0, challenge: 0, managed_challenge: 0, log: 0, skip: 0 });
     }
     const entry = byDate.get(date)!;
-    const key = action.toLowerCase().replace(/-/g, "_") as keyof WafDaySeries;
-    if (key in entry && key !== "date") {
-      (entry[key] as number) += row.count;
-    }
+    const key = firewallActionKey(action);
+    if (key === "managedchallenge") entry.managed_challenge += row.count;
+    else if (CHALLENGE_ACTIONS.has(key)) entry.challenge += row.count;
+    else if (key === "block" || key === "skip" || key === "log") entry[key] += row.count;
   }
 
   return Array.from(byDate.values()).sort((a, b) => a.date.localeCompare(b.date));
@@ -811,7 +826,7 @@ export async function fetchWafAttackScoreBreakdown(
 
 export interface WafTopCountryRow {
   country: string;
-  action: string;
+  /** Non-allow firewall events, not just blocks. */
   count: number;
 }
 
@@ -822,8 +837,10 @@ export async function fetchWafTopCountries(
   until: string,
   limit = 10
 ): Promise<WafTopCountryRow[]> {
+  // Group by country alone so Cloudflare ranks country totals, not country/action pairs.
+  const rangeVarType = since.includes("T") ? "Time!" : "Date!";
   const query = `
-    query WafTopCountries($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query WafTopCountries($zoneTag: string!, $since: ${rangeVarType}, $until: ${rangeVarType}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -831,7 +848,7 @@ export async function fetchWafTopCountries(
             filter: { ${rangeFilterClause(since)}, action_neq: "allow" }
             orderBy: [count_DESC]
           ) {
-            dimensions { clientCountryName action }
+            dimensions { clientCountryName }
             count
           }
         }
@@ -841,16 +858,17 @@ export async function fetchWafTopCountries(
 
   const data = await gql<{
     firewallEventsAdaptiveGroups: Array<{
-      dimensions: { clientCountryName: string; action: string };
+      dimensions: { clientCountryName: string };
       count: number;
     }>;
   }>(token, query, { zoneTag: zoneId, since, until, limit });
 
-  return (data.firewallEventsAdaptiveGroups ?? []).map((r) => ({
-    country: r.dimensions.clientCountryName || "Unknown",
-    action: r.dimensions.action,
-    count: r.count,
-  }));
+  const byCountry = new Map<string, number>();
+  for (const row of data.firewallEventsAdaptiveGroups ?? []) {
+    const country = row.dimensions.clientCountryName || "Unknown";
+    byCountry.set(country, (byCountry.get(country) ?? 0) + row.count);
+  }
+  return Array.from(byCountry, ([country, count]) => ({ country, count })).sort((a, b) => b.count - a.count);
 }
 
 // ─── 6. WAF Top Paths ─────────────────────────────────────────────────────────
@@ -859,7 +877,7 @@ export interface WafTopPathRow {
   host: string;
   path: string;
   url: string;   // host + path combined for display
-  action: string;
+  /** Total non-allow security events for this host+path. */
   count: number;
 }
 
@@ -870,8 +888,9 @@ export async function fetchWafTopPaths(
   until: string,
   limit = 10
 ): Promise<WafTopPathRow[]> {
+  const rangeVarType = since.includes("T") ? "Time!" : "Date!";
   const query = `
-    query WafTopPaths($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query WafTopPaths($zoneTag: string!, $since: ${rangeVarType}, $until: ${rangeVarType}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -879,7 +898,7 @@ export async function fetchWafTopPaths(
             filter: { ${rangeFilterClause(since)}, action_neq: "allow" }
             orderBy: [count_DESC]
           ) {
-            dimensions { clientRequestHTTPHost clientRequestPath action }
+            dimensions { clientRequestHTTPHost clientRequestPath }
             count
           }
         }
@@ -889,7 +908,7 @@ export async function fetchWafTopPaths(
 
   const data = await gql<{
     firewallEventsAdaptiveGroups: Array<{
-      dimensions: { clientRequestHTTPHost: string; clientRequestPath: string; action: string };
+      dimensions: { clientRequestHTTPHost: string; clientRequestPath: string };
       count: number;
     }>;
   }>(token, query, { zoneTag: zoneId, since, until, limit });
@@ -897,13 +916,7 @@ export async function fetchWafTopPaths(
   return (data.firewallEventsAdaptiveGroups ?? []).map((r) => {
     const host = r.dimensions.clientRequestHTTPHost || "";
     const path = r.dimensions.clientRequestPath || "/";
-    return {
-      host,
-      path,
-      url: host ? `${host}${path}` : path,
-      action: r.dimensions.action,
-      count: r.count,
-    };
+    return { host, path, url: host ? `${host}${path}` : path, count: r.count };
   });
 }
 
@@ -1145,22 +1158,20 @@ export async function fetchTlsKeyExchangeBreakdown(
     }
   `;
 
-  try {
-    const data = await gql<{
-      httpRequestsAdaptiveGroups: Array<{
-        dimensions: { clientTLSKeyExchangeGroup: string };
-        avg: { sampleInterval: number };
-        count: number;
-      }>;
-    }>(token, query, { zoneTag: zoneId, since, until });
+  // Propagate GraphQL errors so fetch-appsec records `errors.tlsKeyExchange`
+  // instead of silently turning a failed query into "0% PQC adoption".
+  const data = await gql<{
+    httpRequestsAdaptiveGroups: Array<{
+      dimensions: { clientTLSKeyExchangeGroup: string };
+      avg: { sampleInterval: number };
+      count: number;
+    }>;
+  }>(token, query, { zoneTag: zoneId, since, until });
 
-    return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
-      group: r.dimensions.clientTLSKeyExchangeGroup || "unknown",
-      requests: r.count,
-    }));
-  } catch {
-    return [];
-  }
+  return (data.httpRequestsAdaptiveGroups ?? []).map((r) => ({
+    group: r.dimensions.clientTLSKeyExchangeGroup || "unknown",
+    requests: r.count,
+  }));
 }
 
 // ─── 10. HTTP Protocol Breakdown ──────────────────────────────────────────────
@@ -1230,19 +1241,20 @@ export async function fetchDdosTimeSeries(
   since: string,
   until: string
 ): Promise<DDoSDaySeries[]> {
+  const rangeVarType = since.includes("T") ? "Time!" : "Date!";
   const query = `
-    query DDoSSeries($zoneTag: string!, $since: Date!, $until: Date!) {
+    query DDoSSeries($zoneTag: string!, $since: ${rangeVarType}, $until: ${rangeVarType}) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
-            limit: 31
+            limit: 1000
             filter: {
               ${rangeFilterClause(since)},
               source: "l7ddos"
             }
             orderBy: [date_ASC]
           ) {
-            dimensions { date }
+            dimensions { date action }
             count
           }
         }
@@ -1252,16 +1264,23 @@ export async function fetchDdosTimeSeries(
 
   const data = await gql<{
     firewallEventsAdaptiveGroups: Array<{
-      dimensions: { date: string };
+      dimensions: { date: string; action: string };
       count: number;
     }>;
   }>(token, query, { zoneTag: zoneId, since, until });
 
-  return (data.firewallEventsAdaptiveGroups ?? []).map((r) => ({
-    date: r.dimensions.date,
-    mitigated: r.count,
-  }));
+  // Only events that actually stopped or challenged a request are "mitigated";
+  // log-only DDoS detections are not mitigation. Folded to one row per date.
+  const byDate = new Map<string, number>();
+  for (const r of data.firewallEventsAdaptiveGroups ?? []) {
+    if (!MITIGATING_ACTIONS.has(firewallActionKey(r.dimensions.action))) continue;
+    byDate.set(r.dimensions.date, (byDate.get(r.dimensions.date) ?? 0) + r.count);
+  }
+  return Array.from(byDate.entries())
+    .map(([date, mitigated]) => ({ date, mitigated }))
+    .sort((a, b) => a.date.localeCompare(b.date));
 }
+
 
 // ─── 12. DDoS Attack Vectors (bar chart) ─────────────────────────────────────
 
@@ -1278,8 +1297,9 @@ export async function fetchDdosVectors(
   until: string,
   limit = 10
 ): Promise<DDoSVectorRow[]> {
+  const rangeVarType = since.includes("T") ? "Time!" : "Date!";
   const query = `
-    query DDoSVectors($zoneTag: string!, $since: Date!, $until: Date!, $limit: int!) {
+    query DDoSVectors($zoneTag: string!, $since: ${rangeVarType}, $until: ${rangeVarType}, $limit: int!) {
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
@@ -1303,13 +1323,19 @@ export async function fetchDdosVectors(
       dimensions: { ruleId: string; action: string };
       count: number;
     }>;
-  }>(token, query, { zoneTag: zoneId, since, until, limit });
+  }>(token, query, { zoneTag: zoneId, since, until, limit: 500 });
 
-  return (data.firewallEventsAdaptiveGroups ?? []).map((r) => ({
-    vector: r.dimensions.ruleId || "unknown",
-    action: r.dimensions.action,
-    count: r.count,
-  }));
+  // Log-only detections are not mitigations; fold actions of the same vector together.
+  const byVector = new Map<string, DDoSVectorRow>();
+  for (const r of data.firewallEventsAdaptiveGroups ?? []) {
+    if (!MITIGATING_ACTIONS.has(firewallActionKey(r.dimensions.action))) continue;
+    const vector = r.dimensions.ruleId || "unknown";
+    const entry = byVector.get(vector) ?? { vector, action: r.dimensions.action, count: 0 };
+    if (entry.action !== r.dimensions.action) entry.action = "multiple";
+    entry.count += r.count;
+    byVector.set(vector, entry);
+  }
+  return Array.from(byVector.values()).sort((a, b) => b.count - a.count).slice(0, limit);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1365,11 +1391,11 @@ export async function fetchCountryDistribution(
       viewer {
         zones(filter: { zoneTag: $zoneTag }) {
           firewallEventsAdaptiveGroups(
-            limit: 200
+            limit: 2000
             filter: { ${rangeFilterClause(since)}, action_neq: "allow" }
             orderBy: [count_DESC]
           ) {
-            dimensions { clientCountryName }
+            dimensions { clientCountryName action }
             count
             avg { sampleInterval }
           }
@@ -1388,7 +1414,7 @@ export async function fetchCountryDistribution(
     }>(token, reqQuery, { zoneTag: zoneId, since, until }),
     gql<{
       firewallEventsAdaptiveGroups: Array<{
-        dimensions: { clientCountryName: string };
+        dimensions: { clientCountryName: string; action: string };
         count: number;
       }>;
     }>(token, threatQuery, { zoneTag: zoneId, since, until }),
@@ -1405,6 +1431,8 @@ export async function fetchCountryDistribution(
     });
   }
   for (const t of threatData.firewallEventsAdaptiveGroups ?? []) {
+    // "threats" are events that blocked or challenged a request; log/skip events are not threats stopped.
+    if (!MITIGATING_ACTIONS.has(firewallActionKey(t.dimensions.action))) continue;
     const name = t.dimensions.clientCountryName || "Unknown";
     const row = totals.get(name);
     if (row) row.threats += t.count;
@@ -2120,11 +2148,12 @@ export async function fetchContentTypeBreakdown(
 export interface ReferrerRow {
   refererHost: string;
   requests: number;
-  category: "direct" | "search" | "social" | "referral";
+  category: "direct" | "same_zone" | "search" | "social" | "referral";
 }
 
 export interface ReferrerCategoryTotals {
   direct: number;
+  same_zone: number;
   search: number;
   social: number;
   referral: number;
@@ -2142,8 +2171,25 @@ export interface TopReferrersResult {
 const SEARCH_ENGINES = ["google", "bing", "yahoo", "duckduckgo", "baidu", "yandex", "ecosia"];
 const SOCIAL_NETWORKS = ["facebook", "twitter", "instagram", "linkedin", "tiktok", "reddit", "youtube", "pinterest", "snapchat"];
 
-function categorizeReferrer(host: string): ReferrerRow["category"] {
+function normalizeHost(host: string): string {
+  return host.trim().toLowerCase().replace(/:\d+$/, "").replace(/\.+$/, "");
+}
+
+/**
+ * Matches the zone apex or a strict dot-boundary subdomain of it, so
+ * `notexample.com` is never treated as same-zone for `example.com`.
+ */
+export function isSameZoneHost(host: string, zoneName?: string): boolean {
+  if (!zoneName) return false;
+  const h = normalizeHost(host);
+  const z = normalizeHost(zoneName);
+  if (!h || !z || !z.includes(".")) return false;
+  return h === z || h.endsWith(`.${z}`);
+}
+
+export function categorizeReferrer(host: string, zoneName?: string): ReferrerRow["category"] {
   if (!host || host === "" || host === "-") return "direct";
+  if (isSameZoneHost(host, zoneName)) return "same_zone";
   const lower = host.toLowerCase();
   if (SEARCH_ENGINES.some((s) => lower.includes(s))) return "search";
   if (SOCIAL_NETWORKS.some((s) => lower.includes(s))) return "social";
@@ -2170,7 +2216,8 @@ export async function fetchTopReferrers(
   zoneId: string,
   since: string,
   until: string,
-  topN = 20
+  topN = 20,
+  zoneName?: string
 ): Promise<TopReferrersResult> {
   const query = `
     query TopReferrers($zoneTag: string!, $since: string!, $until: string!, $limit: int!) {
@@ -2203,11 +2250,11 @@ export async function fetchTopReferrers(
     return {
       refererHost: host || "(direct)",
       requests: r.count,
-      category: categorizeReferrer(host),
+      category: categorizeReferrer(host, zoneName),
     };
   });
 
-  const categoryTotals: ReferrerCategoryTotals = { direct: 0, search: 0, social: 0, referral: 0 };
+  const categoryTotals: ReferrerCategoryTotals = { direct: 0, same_zone: 0, search: 0, social: 0, referral: 0 };
   for (const r of rows) categoryTotals[r.category] += r.requests;
 
   // Rows already arrive sorted by count_DESC from GraphQL — top N is just a slice.
@@ -2225,27 +2272,63 @@ export interface DnsRecordSummary {
   proxiedCount: number;
   dnsOnlyCount: number;
   byType: { type: string; count: number }[];
+  /** Records of a type Cloudflare can proxy (A, AAAA, CNAME) among those scanned. */
+  proxiableCount?: number;
+  /** Records actually read. Equals totalRecords unless `partial`. */
+  scannedRecords?: number;
+  /** True when not every record could be read; proxied/DNS-only/type counts then cover only `scannedRecords`. */
+  partial?: boolean;
 }
 
 export async function fetchDnsRecordSummary(
   token: string,
   zoneId: string
 ): Promise<DnsRecordSummary> {
-  const res = await fetch(
-    `https://api.cloudflare.com/client/v4/zones/${zoneId}/dns_records?per_page=500`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!res.ok) throw new Error(`DNS records HTTP ${res.status}`);
+  // Page through the whole zone. A single page used to supply total_count but
+  // only the first page's proxied/DNS-only/type counts, so a zone larger than
+  // one page reported "N of TOTAL proxied" with N drawn from a partial sample.
+  const PER_PAGE = 1000;
+  const MAX_PAGES = 50;
+  const records: Array<{ type: string; proxied?: boolean }> = [];
+  let reportedTotal: number | undefined;
+  let totalPages: number | undefined;
+  let page = 1;
+  for (; page <= MAX_PAGES; page++) {
+    const res = await fetch(
+      `https://api.cloudflare.com/client/v4/zones/${zoneId}/dns_records?per_page=${PER_PAGE}&page=${page}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    if (!res.ok) throw new Error(`DNS records HTTP ${res.status}`);
+    const j = (await res.json()) as {
+      success?: boolean;
+      result?: Array<{ type: string; proxied?: boolean }>;
+      result_info?: { total_count?: number; total_pages?: number };
+    };
+    if (j.success === false || !Array.isArray(j.result)) throw new Error("DNS records response was unsuccessful or incomplete");
+    const batch = j.result;
+    records.push(...batch);
+    reportedTotal = j.result_info?.total_count ?? reportedTotal;
+    totalPages = j.result_info?.total_pages ?? totalPages;
+    if (totalPages !== undefined) {
+      if (page >= totalPages) break;
+      if (batch.length === 0) throw new Error("DNS records pagination ended before the final page");
+    } else if (reportedTotal !== undefined) {
+      if (records.length >= reportedTotal) break;
+      if (batch.length === 0) throw new Error("DNS records pagination ended before the reported total");
+    } else if (batch.length < PER_PAGE) break;
+  }
 
-  const j = (await res.json()) as {
-    result: Array<{ type: string; proxied?: boolean }>;
-    result_info?: { total_count: number };
-  };
-
-  const records = j.result ?? [];
-  const totalRecords = j.result_info?.total_count ?? records.length;
+  const scannedRecords = records.length;
+  // Do not expose partial breakdowns to legacy consumers that lack a partial-scan UI.
+  if (page > MAX_PAGES || (reportedTotal !== undefined && scannedRecords !== reportedTotal)) {
+    throw new Error("DNS records scan incomplete or changed during pagination");
+  }
+  const partial = false;
+  const totalRecords = scannedRecords;
   const proxiedCount = records.filter((r) => r.proxied).length;
-  const dnsOnlyCount = records.filter((r) => !r.proxied).length;
+  const dnsOnlyCount = scannedRecords - proxiedCount;
+  // Only A, AAAA and CNAME records can be proxied; MX/TXT/NS/etc. are DNS-only by design.
+  const proxiableCount = records.filter((r) => PROXIABLE_TYPES.has(r.type)).length;
 
   // Count by type
   const typeMap = new Map<string, number>();
@@ -2256,8 +2339,10 @@ export async function fetchDnsRecordSummary(
     .map(([type, count]) => ({ type, count }))
     .sort((a, b) => b.count - a.count);
 
-  return { totalRecords, proxiedCount, dnsOnlyCount, byType };
+  return { totalRecords, proxiedCount, dnsOnlyCount, byType, proxiableCount, scannedRecords, partial };
 }
+
+const PROXIABLE_TYPES = new Set(["A", "AAAA", "CNAME"]);
 
 // -- 26. DNS Query Analytics (GraphQL, account-level) ------------------------
 

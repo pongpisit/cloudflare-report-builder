@@ -653,7 +653,7 @@ test("a one-day report never claims a peak day, even though its UTC series spans
   expect(one).not.toMatch(/busiest day|Peak day/i);
   const week = realShapeZone() as unknown as Record<string, unknown> & { meta: { days: number } };
   week.meta.days = 7;
-  expect(allText(week as never)).toContain("The busiest day for blocked or challenged requests was 2026-11-17");
+  expect(allText(week as never)).toContain("The busiest day for blocked or challenged events was 2026-11-17");
 });
 
 test("cache hit rate is explained when most traffic is dynamic, and a minimum TLS of 1.0 is reported", () => {
@@ -809,7 +809,10 @@ test("a scheduled run fetches Radar once alongside the models, shows it, and sen
   try {
     const up = await run(false);
     expect(up.result.ok).toBe(true); expect(radarCalls).toBe(1);
-    expect(up.sends[0].html).toContain("Java4Shell: remote code execution in OpenJDK");
+    const posts = parseZeroWire(feed);
+    expect(up.sends[0].html).toContain(posts[0].url);
+    expect(up.sends[0].html).toContain(posts[2].url);
+    expect(up.sends[0].html).not.toContain(posts[3].url);
     const down = await run(true);
     expect(down.result.ok).toBe(true);
     expect(down.sends[0].html).toContain("could not be reached for this report (Radar returned HTTP 503)");
@@ -938,7 +941,7 @@ test("the AppSec report page shows the real section titles, topic notes and Rada
   const { ai } = fakeAi(call => call.model === SEVERITY_MODEL ? { answers: {} } : call.system.includes("final editor") ? { response: "no" } : { response: proseFor(call.user) });
   const { pack } = appsecFactPack(appsecExample() as never);
   const summary = await buildExecutiveSummary({ AI: ai } as never, pack, false);
-  const radar = { ok: true, fetchedAt: "2026-11-18T00:00:00Z", briefings: parseZeroWire(readFileSync("tests/custom-dashboard/fixtures/zero-wire-feed.xml", "utf8")).slice(0, 3) };
+  const radar = { ok: true, fetchedAt: "2026-11-18T00:00:00Z", briefings: parseZeroWire(readFileSync("tests/custom-dashboard/fixtures/zero-wire-feed.xml", "utf8")).slice(0, 5) };
   await page.route("**/api/**", route => {
     const path = new URL(route.request().url()).pathname;
     if (path === "/api/appsec") return route.fulfill({ json: { ok: true, appsec: appsecExample() } });
@@ -960,7 +963,14 @@ test("the AppSec report page shows the real section titles, topic notes and Rada
     await expect(box.locator(`[data-section="${section.id}"]`)).toContainText(`${i + 1}. ${section.title}`);
   }
   await expect(box.locator("[data-topic]").first()).toBeVisible();
-  await expect(page.getByTestId("radar-news")).toContainText("Java4Shell");
+  const news = page.getByRole("region", { name: "Recent vulnerabilities and attacks" });
+  const entries = news.locator("ol > li");
+  await expect(entries).toHaveCount(5);
+  await expect(entries.first()).toContainText("Java4Shell");
+  await expect(entries.first()).toContainText("CVE-2026-114938");
+  await expect(entries.first()).toContainText("Not stated in this briefing");
+  await expect(news).toContainText("This attack targets SSH, not HTTP, so WAF rules do not apply.");
+  await expect(entries.last().getByRole("link")).toHaveAttribute("href", radar.briefings[4].url);
   const text = await page.locator("main, body").first().innerText();
   for (const label of OLD_LABELS) expect(text).not.toContain(label.toUpperCase());
   // The export is the rendered DOM, so the structured summary and the news are part of it.
@@ -1001,8 +1011,8 @@ test("WAF rule counts match the zone: managed rulesets and custom rules are coun
     ...Array.from({ length: 2 }, (_, i) => ({ id: `r${i}`, phase: "http_ratelimit", enabled: true, action: "block" })),
   ];
   const text = appsecFactPack(z as never).pack.sections.find(s => s.id === "posture")!.facts.find(f => f.id === "p-rules")!.text;
-  expect(text).toContain("2 managed WAF rulesets are deployed");
+  expect(text).toContain("2 managed WAF rulesets are listed");
   expect(text).toContain("with 3 custom WAF rules enabled");
   expect(text).toContain("and 2 rate limiting rules enabled (2 block or challenge)");
-  expect(text).not.toMatch(/\b6 WAF|\b\d+ WAF rulesets? (are|is) deployed/);
+  expect(text).not.toMatch(/\b6 WAF|\b\d+ WAF rulesets? (are|is) (deployed|listed)/);
 });

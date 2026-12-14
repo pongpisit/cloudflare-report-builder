@@ -882,8 +882,9 @@ export interface RequestsSummary {
   // totalThreats: from httpRequests1dGroups.sum.threats — exact, same datasource as totalRequests.
   // Correct number to use for Sankey "Blocked" node. Prevents blocked > total situation.
   totalThreats: number;
-  totalThreatsBlocked: number;
-  uniqueVisitors: number;
+  totalThreatsBlocked?: number;
+  totalThreatsChallenged?: number;
+  uniqueVisitors?: number;
   totalBandwidthBytes: number;
   cachedBandwidthBytes: number;
   cacheHitRatePct: number;
@@ -987,7 +988,7 @@ export interface ContentTypeData {
 export interface ReferrerData {
   refererHost: string;
   requests: number;
-  category: "direct" | "search" | "social" | "referral";
+  category: "direct" | "same_zone" | "search" | "social" | "referral";
 }
 
 // ─── DNS Summary ──────────────────────────────────────────────────────────────
@@ -997,6 +998,9 @@ export interface DnsRecordSummaryData {
   proxiedCount: number;
   dnsOnlyCount: number;
   byType: { type: string; count: number }[];
+  proxiableCount?: number;
+  scannedRecords?: number;
+  partial?: boolean;
 }
 
 export interface DnsQueryTypeData {
@@ -1054,12 +1058,17 @@ export interface AppSecData extends Record<string, any> {
   tlsVersionBreakdown: TlsVersionBucket[];
   ddosAttackVectors: DDoSAttackVector[];
 
-  // ── Post-Quantum Cryptography (PQC) Readiness ──
-  // clientTLSKeyExchangeGroup breakdown; hybrid PQC groups (X25519MLKEM768,
-  // X25519Kyber768Draft00) combine classical ECDH with a quantum-resistant KEM.
-  tlsKeyExchangeBreakdown: { group: string; requests: number; pct: number; isPqc: boolean; isUnknown: boolean }[];
-  pqcAdoptionPct: number;
-  pqcApplicableCoveragePct: number;
+  // ── Visitor-to-Cloudflare Post-Quantum Cryptography (PQC) key exchange ──
+  // Request-weighted clientTLSKeyExchangeGroup breakdown. Distinguishes
+  // standardized ML-KEM (X25519MLKEM768) from obsolete Kyber draft groups and
+  // separates unavailable telemetry or requests with no recorded group from 0%.
+  tlsKeyExchangeBreakdown: { group: string; requests: number; pct: number; isPqc: boolean; isUnknown: boolean; pqcClass?: import("../../../shared/pqc").PqcGroupClass }[];
+  pqcStatus?: import("../../../shared/pqc").PqcMeasurementStatus;
+  pqcAdoptionPct: number | null;
+  pqcMlkemPct?: number | null;
+  pqcLegacyKyberPct?: number | null;
+  pqcApplicableCoveragePct: number | null;
+  pqcUnknownPct?: number | null;
 
   // Config / posture
   certificates: CertificateInfo[];
@@ -1092,7 +1101,7 @@ export interface AppSecData extends Record<string, any> {
    *  larger sample than `topReferrers` — see REFERRER_AGGREGATE_LIMIT in
    *  cf-graphql.ts. Use this for category summaries; do NOT re-derive
    *  category totals by summing `topReferrers` (that under-counts). */
-  referrerCategoryTotals: { direct: number; search: number; social: number; referral: number };
+  referrerCategoryTotals: { direct: number; same_zone?: number; search: number; social: number; referral: number };
 
   // ── Dashboard Analytics Parity ──
   sourceBrowsers: { browser: string; requests: number }[];
@@ -1115,7 +1124,7 @@ export interface AppSecData extends Record<string, any> {
   }>;
 
   // ── DNS Summary ──
-  dnsRecordSummary: DnsRecordSummaryData;
+  dnsRecordSummary?: DnsRecordSummaryData;
   dnsQueryTypeBreakdown: DnsQueryTypeData[];
   dnsQueryTimeSeries: DnsQueryDayData[];
   dnsTopHostnames: { hostname: string; queryType: string; count: number }[];

@@ -13,44 +13,56 @@ interface Props {
 }
 
 const CATEGORY_COLORS: Record<ReferrerData["category"], string> = {
-  direct:   "#3B82F6",
-  search:   "#10B981",
-  social:   "#8B5CF6",
-  referral: "#F6821F",
+  direct:    "#3B82F6",
+  same_zone: "#0D9488",
+  search:    "#10B981",
+  social:    "#8B5CF6",
+  referral:  "#F6821F",
 };
 
 const CATEGORY_LABELS: Record<ReferrerData["category"], string> = {
-  direct:   "Direct / None",
-  search:   "Search Engines",
-  social:   "Social Media",
-  referral: "Referral Sites",
+  direct:    "Direct / None",
+  same_zone: "Same-Zone / Internal",
+  search:    "Search Engines",
+  social:    "Social Media",
+  referral:  "External Referrals",
 };
 
 const CATEGORY_DESC: Record<ReferrerData["category"], string> = {
-  direct:   "Direct navigation or missing referrer header",
-  search:   "Google, Bing, DuckDuckGo, Baidu, etc.",
-  social:   "Facebook, Twitter, LinkedIn, Reddit, etc.",
-  referral: "Other external websites linking to this zone",
+  direct:    "Direct navigation or missing referrer header",
+  same_zone: "Same-domain or subdomain navigation within this zone",
+  search:    "Google, Bing, DuckDuckGo, Baidu, etc.",
+  social:    "Facebook, Twitter, LinkedIn, Reddit, etc.",
+  referral:  "External websites linking to this zone",
+};
+
+const CATEGORY_BADGE: Record<ReferrerData["category"], string> = {
+  direct:    "dir",
+  same_zone: "int",
+  search:    "src",
+  social:    "soc",
+  referral:  "ext",
 };
 
 export default function TrafficSourcesSection({ data }: Props) {
   const referrers = data.topReferrers ?? [];
+  const hasInternal = Boolean(
+    (data.referrerCategoryTotals?.same_zone ?? 0) > 0 ||
+    referrers.some((r) => r.category === "same_zone")
+  );
+  const categories = (hasInternal
+    ? (["direct", "same_zone", "search", "social", "referral"] as const)
+    : (["direct", "search", "social", "referral"] as const));
 
   // Category totals come from `referrerCategoryTotals` (computed server-side
   // over a much larger sample of distinct referrer hosts), NOT by summing
-  // `referrers` (a small top-N list for table display only). Summing the
-  // top-N list under-counts categories whose hosts don't individually rank
-  // in the top N — confirmed real-world symptom: "Search Engines: 0%" /
-  // "Social Media: 0%" on a zone with billions of requests, because
-  // google.com/facebook.com didn't happen to be in the top 20 individual
-  // referrer hosts by raw count, even though real search/social traffic
-  // existed further down the distribution.
-  const byCategory = data.referrerCategoryTotals ?? referrers.reduce<Record<string, number>>((acc, r) => {
+  // `referrers` (a small top-N list for table display only).
+  const byCategory: Record<string, number> = data.referrerCategoryTotals ?? referrers.reduce<Record<string, number>>((acc, r) => {
     acc[r.category] = (acc[r.category] ?? 0) + r.requests;
     return acc;
   }, {});
 
-  const categoryPieData = (["direct", "search", "social", "referral"] as const)
+  const categoryPieData = categories
     .filter((c) => (byCategory[c] ?? 0) > 0)
     .map((c) => ({
       name: CATEGORY_LABELS[c],
@@ -58,8 +70,7 @@ export default function TrafficSourcesSection({ data }: Props) {
       color: CATEGORY_COLORS[c],
     }));
 
-  const totalRequests = (["direct", "search", "social", "referral"] as const)
-    .reduce((s, c) => s + (byCategory[c] ?? 0), 0);
+  const totalRequests = categories.reduce((s, c) => s + (byCategory[c] ?? 0), 0);
 
   return (
     <section className="report-section">
@@ -76,8 +87,8 @@ export default function TrafficSourcesSection({ data }: Props) {
       ) : (
         <div className="space-y-6">
           {/* Category summary cards */}
-          <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
-            {(["direct", "search", "social", "referral"] as const).map((cat) => {
+          <div className={`grid grid-cols-2 gap-4 ${hasInternal ? "sm:grid-cols-5" : "sm:grid-cols-4"}`}>
+            {categories.map((cat) => {
               const count = byCategory[cat] ?? 0;
               const pct = totalRequests > 0 ? ((count / totalRequests) * 100).toFixed(1) : "0.0";
               return (
@@ -144,7 +155,7 @@ export default function TrafficSourcesSection({ data }: Props) {
                               className="inline-block px-1.5 py-0.5 rounded-full text-[9px] font-semibold text-white"
                               style={{ backgroundColor: CATEGORY_COLORS[r.category] }}
                             >
-                              {r.category.slice(0, 3)}
+                              {CATEGORY_BADGE[r.category] ?? r.category.slice(0, 3)}
                             </span>
                           </td>
                           <td className="px-3 py-1.5 text-right font-mono text-cf-gray-700">

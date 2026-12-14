@@ -19,6 +19,7 @@ import StackedBarChart from "../../components/charts/StackedBarChart";
 import PieBreakdownChart from "../../components/charts/PieBreakdownChart";
 import HorizontalBarChart from "../../components/charts/HorizontalBarChart";
 import CertificateTable from "../../components/tables/CertificateTable";
+import { wafInventory, formatSeconds } from "../../../../../shared/waf-inventory";
 
 interface Props {
   data: AppSecData;
@@ -85,6 +86,11 @@ export default function AppSecSection({ data }: Props) {
     botScoreBreakdown, cacheStatusBreakdown, tlsVersionBreakdown, ddosAttackVectors,
     certificates, rateLimitRules, wafManagedRules, errors,
   } = data;
+
+  // Rule counts come from the shared inventory so custom firewall, modern and legacy rate limiting, and the managed
+  // ruleset catalog are never merged, and unreadable rules are shown as unavailable rather than zero.
+  const inv = wafInventory({ customWafRules: data.customWafRules, rateLimitRules, errors });
+  const rl = inv.rateLimit;
 
   const totalDdos = ddosTimeSeries.reduce((s, d) => s + d.mitigated, 0);
   const totalWafEvents = wafTimeSeries.reduce(
@@ -228,18 +234,16 @@ export default function AppSecSection({ data }: Props) {
             color="blue"
           />
           <StatCard
-            title="Threats Blocked"
-            value={formatNumber(summary.totalThreatsBlocked)}
-            subtitle={`WAF + DDoS combined`}
+            title="Firewall Block Events"
+            value={summary.totalThreatsBlocked == null ? "Unavailable" : formatNumber(summary.totalThreatsBlocked)}
+            subtitle="Block actions only; challenges counted separately"
             icon={<Shield size={18} />}
             color="orange"
-            trend="up"
-            trendLabel="Protected by Cloudflare"
           />
           <StatCard
             title="DDoS Mitigated"
             value={formatNumber(totalDdos)}
-            subtitle="L7 DDoS events blocked"
+            subtitle="L7 DDoS mitigation events (overlap firewall events)"
             icon={<Zap size={18} />}
             color="red"
           />
@@ -292,9 +296,9 @@ export default function AppSecSection({ data }: Props) {
             color="purple"
           />
           <StatCard
-            title="Managed Rules"
-            value={wafManagedRules.filter((r) => r.enabled).length}
-            subtitle={`of ${wafManagedRules.length} rulesets enabled`}
+            title="Managed WAF Deployment"
+            value="Not verified"
+            subtitle="Ruleset list alone does not establish deployment"
             color="teal"
           />
         </div>
@@ -442,20 +446,16 @@ export default function AppSecSection({ data }: Props) {
           <StatCard
             title="Request Cache Hit"
             value={`${summary.cacheHitRatePct}%`}
-            subtitle="Requests served from cache"
+            subtitle="Requests counted as cache hits"
             icon={<TrendingDown size={18} />}
             color="green"
-            trend="up"
-            trendLabel="Origin offload rate"
           />
           <StatCard
             title="Bandwidth Cache Hit"
-            value={`${(summary as unknown as Record<string, number>)["cacheBandwidthHitRatePct"] ?? summary.cacheHitRatePct}%`}
+            value={typeof summary.cacheBandwidthHitRatePct === "number" ? `${summary.cacheBandwidthHitRatePct}%` : "Unavailable"}
             subtitle="Bytes served from cache"
             icon={<Activity size={18} />}
             color="teal"
-            trend="up"
-            trendLabel="Bandwidth cost savings"
           />
           <StatCard
             title="Bandwidth Served"
@@ -466,10 +466,8 @@ export default function AppSecSection({ data }: Props) {
           <StatCard
             title="Bandwidth Saved"
             value={formatBytes(summary.cachedBandwidthBytes)}
-            subtitle="Served from cache (origin saved)"
+            subtitle="Bytes served from cache"
             color="orange"
-            trend="up"
-            trendLabel={`$${(summary as unknown as Record<string, Record<string, number>>)["costSavings"]?.["monthlyBandwidthSavings"] ?? 0}/mo saved`}
           />
         </div>
 
@@ -658,51 +656,59 @@ export default function AppSecSection({ data }: Props) {
       </div>
 
       {/* ── Rate Limiting ─────────────────────────────────────────────────── */}
-      {rateLimitRules.length > 0 && (
+      {(rl.total > 0 || rl.partial) && (
         <div>
-          <h3 className="text-base font-semibold text-cf-navy mb-4 flex items-center gap-2">
-            <Globe size={16} className="text-cf-teal" /> Rate Limiting Rules
+          <h3 className="text-base font-semibold text-cf-navy mb-1 flex items-center gap-2">
+            <Globe size={16} className="text-cf-teal" aria-hidden="true" /> Rate Limiting
           </h3>
-          <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 overflow-hidden">
-            <table className="w-full text-xs">
-              <thead>
-                <tr className="bg-cf-gray-50 border-b border-cf-gray-100">
-                  <th className="text-left px-4 py-3 font-semibold text-cf-gray-600">Description</th>
-                  <th className="text-right px-4 py-3 font-semibold text-cf-gray-600">Threshold</th>
-                  <th className="text-right px-4 py-3 font-semibold text-cf-gray-600">Period</th>
-                  <th className="text-center px-4 py-3 font-semibold text-cf-gray-600">Action</th>
-                  <th className="text-center px-4 py-3 font-semibold text-cf-gray-600">Status</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rateLimitRules.map((r) => (
-                  <tr key={r.id} className="border-b border-cf-gray-50 hover:bg-cf-gray-50">
-                    <td className="px-4 py-3 text-cf-navy">
-                      {r.description || <span className="text-cf-gray-400">—</span>}
-                    </td>
-                    <td className="px-4 py-3 text-right text-cf-navy font-medium">
-                      {r.threshold.toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3 text-right text-cf-gray-600">{r.period}s</td>
-                    <td className="px-4 py-3 text-center">
-                      <span className="inline-block px-2 py-0.5 rounded-full bg-orange-50 text-orange-700 border border-orange-200 font-medium">
-                        {r.action}
-                      </span>
-                    </td>
-                    <td className="px-4 py-3 text-center">
-                      {r.enabled ? (
-                        <span className="inline-flex items-center gap-1 text-green-600 font-medium">
-                          <CheckCircle size={12} /> Active
-                        </span>
-                      ) : (
-                        <span className="text-cf-gray-400">Disabled</span>
-                      )}
-                    </td>
+          <p className="text-xs text-cf-gray-500 mb-3">
+            {rl.partial
+              ? "Rate limiting inventory is incomplete: one or more sources are unavailable, not zero."
+              : `${rl.active} of ${rl.total} rules enabled (${rl.modernConfigured} rulesets-engine, ${rl.legacyConfigured} legacy).`}
+          </p>
+          {!inv.legacyUnavailable && (rateLimitRules?.length ?? 0) > 0 && (
+            <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 overflow-hidden">
+              <table className="w-full text-xs">
+                <caption className="sr-only">Legacy rate limiting rules</caption>
+                <thead>
+                  <tr className="bg-cf-gray-50 border-b border-cf-gray-100">
+                    <th scope="col" className="text-left px-4 py-3 font-semibold text-cf-gray-600">Legacy rule</th>
+                    <th scope="col" className="text-right px-4 py-3 font-semibold text-cf-gray-600">Threshold</th>
+                    <th scope="col" className="text-right px-4 py-3 font-semibold text-cf-gray-600">Period</th>
+                    <th scope="col" className="text-center px-4 py-3 font-semibold text-cf-gray-600">Action</th>
+                    <th scope="col" className="text-center px-4 py-3 font-semibold text-cf-gray-600">Status</th>
                   </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+                </thead>
+                <tbody>
+                  {rateLimitRules.map((r, i) => (
+                    <tr key={`${r.id}-${i}`} className="border-b border-cf-gray-50 hover:bg-cf-gray-50">
+                      <td className="px-4 py-3 text-cf-navy">
+                        {r.description || <span className="text-cf-gray-400">—</span>}
+                      </td>
+                      <td className="px-4 py-3 text-right text-cf-navy font-medium">
+                        {r.threshold.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-3 text-right text-cf-gray-600">{formatSeconds(r.period)}</td>
+                      <td className="px-4 py-3 text-center">
+                        <span className="inline-block px-2 py-0.5 rounded-full bg-orange-50 text-orange-700 border border-orange-200 font-medium">
+                          {r.action}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3 text-center">
+                        {r.enabled ? (
+                          <span className="inline-flex items-center gap-1 text-green-700 font-medium">
+                            <CheckCircle size={12} aria-hidden="true" /> Enabled
+                          </span>
+                        ) : (
+                          <span className="text-cf-gray-500">Disabled</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
         </div>
       )}
 

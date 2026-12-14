@@ -84,6 +84,9 @@ async function serialiseReport(): Promise<string> {
   const clone = document.cloneNode(true) as Document;
   clone.querySelectorAll(".print\\:hidden").forEach((el) => el.remove());
   clone.querySelectorAll("script").forEach((el) => el.remove());
+  // Recharts appends this off-screen text measurement helper to the live body.
+  // It is not report content and can become visible in a script-free snapshot.
+  clone.getElementById("recharts_measurement_span")?.remove();
   // Custom measured charts lose ResizeObserver in a script-free snapshot.
   // Preserve their coordinate system so the SVG can scale to a smaller card.
   clone.querySelectorAll<SVGSVGElement>(".mt-report svg:not([viewBox])").forEach(svg => {

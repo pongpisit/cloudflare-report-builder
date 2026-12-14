@@ -1484,6 +1484,8 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
 
   const unwrap = <T>(r: PromiseSettledResult<RestResult<T>>) =>
     r.status === "fulfilled" && r.value.ok ? r.value.data : null;
+  const failed = <T>(r: PromiseSettledResult<RestResult<T>>) =>
+    r.status === "rejected" || !r.value.ok;
 
   // Fetch custom rule names separately (requires 2 REST calls — list + detail)
   const wafRuleNames = await getCustomFirewallRuleNames(token, zoneId).catch(() => new Map<string, string>());
@@ -1502,10 +1504,12 @@ export async function fetchAppSecConfig(token: string, zoneId: string) {
     botMgmt: unwrap(botMgmt),
     rulesets: unwrap(rulesets) ?? [],
     rateLimits: unwrap(rateLimits) ?? [],
+    rateLimitRulesUnavailable: failed(rateLimits),
     cacheLevel: unwrap(cacheLevel),
     browserCacheTtl: unwrap(browserCacheTtl),
     apiShield: unwrap(apiShield),
     ciphers: unwrap(ciphers),
+    ciphersUnavailable: failed(ciphers),
     wafRuleNames,
     // Enhanced settings
     allSettings: settingsMap,

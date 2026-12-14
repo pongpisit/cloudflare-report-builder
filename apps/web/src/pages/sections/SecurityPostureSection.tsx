@@ -7,6 +7,8 @@ import {
 } from "lucide-react";
 import type { AppSecData } from "../../types";
 import { formatNumber } from "../../utils/formatters";
+import { summarizeVisitorPqc } from "../../../../../shared/pqc";
+import { rateLimitCoverage } from "../../../../../shared/rate-limiting";
 import SectionHeader from "../../components/SectionHeader";
 import PieBreakdownChart from "../../components/charts/PieBreakdownChart";
 import CertificateTable from "../../components/tables/CertificateTable";
@@ -69,25 +71,21 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
     pct: t.pct,
   }));
 
-  // PQC (Post-Quantum Cryptography) key exchange adoption
-  // "UNK" is a real Cloudflare value meaning no key exchange group applied
-  // (plaintext HTTP, TLS 1.2 static ciphers, resumed sessions) — relabel it
-  // clearly instead of showing a bare, unexplained "UNK", and keep the
-  // adoption rate computed only against applicable (non-UNK) handshakes
-  // (done server-side in pqcAdoptionPct) so it isn't diluted by traffic the
-  // metric doesn't apply to.
-  const tlsKeyExchangeBreakdownRaw = data.tlsKeyExchangeBreakdown ?? [];
-  const pqcAdoptionPct = data.pqcAdoptionPct ?? 0;
-  const pqcApplicableCoveragePct = data.pqcApplicableCoveragePct ?? 0;
-  const keyExchangeGroupLabel = (group: string, isUnknown: boolean) =>
-    isUnknown ? "No Key Exchange (HTTP / TLS 1.2 / Resumed)" : group;
+  // Visitor-to-Cloudflare PQC key exchange (request-weighted via clientTLSKeyExchangeGroup).
+  // Recompute via the shared helper so older archived payloads and failed queries
+  // stay consistent: unavailable != no known group != observed 0%.
+  const pqcUnavailable = Boolean(data.errors?.tlsKeyExchange) || data.pqcStatus === "unavailable";
+  const pqcSummary = summarizeVisitorPqc(data.tlsKeyExchangeBreakdown, { unavailable: pqcUnavailable });
+  const keyExchangeGroupLabel = (group: string, pqcClass: string, isUnknown: boolean) => {
+    if (isUnknown) return "No Key Exchange Group Recorded (HTTP / TLS 1.2 / Resumed)";
+    if (pqcClass === "mlkem") return `${group} (PQC · ML-KEM)`;
+    if (pqcClass === "legacy-kyber") return `${group} (PQC · Obsolete Kyber draft)`;
+    return group;
+  };
 
-  // Cloudflare returns multiple raw group values that all mean "no key
-  // exchange negotiated" (e.g. "UNK" and an empty string) — merge them into
-  // one row so the UI doesn't show a confusing duplicate "No Key Exchange"
-  // entry with two different counts.
-  const knownKeyExchangeRows = tlsKeyExchangeBreakdownRaw.filter((k) => !k.isUnknown);
-  const unknownKeyExchangeRows = tlsKeyExchangeBreakdownRaw.filter((k) => k.isUnknown);
+  // Merge multiple raw "unknown" buckets (e.g. "UNK", "NONE", empty) into one display row.
+  const knownKeyExchangeRows = pqcSummary.breakdown.filter((k) => !k.isUnknown);
+  const unknownKeyExchangeRows = pqcSummary.breakdown.filter((k) => k.isUnknown);
   const tlsKeyExchangeBreakdown = unknownKeyExchangeRows.length === 0
     ? knownKeyExchangeRows
     : [
@@ -98,42 +96,46 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
           pct: Math.round(unknownKeyExchangeRows.reduce((s, k) => s + k.pct, 0) * 10) / 10,
           isPqc: false,
           isUnknown: true,
+          pqcClass: "unknown" as const,
         },
       ].sort((a, b) => b.requests - a.requests);
 
-  // Chart focuses on APPLICABLE handshakes only (excludes the "no key
-  // exchange" bucket) — a pie/donut dominated by one ~96% slice renders the
-  // actually-interesting PQC-vs-classical comparison invisible. The
-  // non-applicable share is already communicated as text + in the list below.
+  // Chart focuses on requests with a known key exchange group; unknown share is shown explicitly beside it.
   const pqcPieData = tlsKeyExchangeBreakdown
     .filter((k) => !k.isUnknown)
     .map((k) => ({
-      name: k.isPqc ? `${k.group} (PQC)` : k.group,
+      name: keyExchangeGroupLabel(k.group, k.pqcClass, false),
       value: k.requests,
     }));
-
-  function tlsKeyExchangeBreakdown_filterKnown(rows: typeof tlsKeyExchangeBreakdownRaw) {
-    return rows.filter((k) => !k.isUnknown);
-  }
 
   const hasErrors = Object.keys(errors).length > 0;
 
   // Detection tools — derived from active config
   const ap = data as AppSecData & Record<string, unknown>;
-  const wafEnabled = (data.wafManagedRules ?? []).filter((r) => r.enabled).length > 0;
+  const managedWafPhases = new Set(["http_request_firewall_managed", "http_response_firewall_managed"]);
+  const managedWafListed = (data.wafManagedRules ?? []).filter(
+    (r) => managedWafPhases.has(r.phase ?? "") && r.name !== "default" && !/^entrypoint/i.test(r.name ?? "")
+  );
+  const wafEnabled = managedWafListed.length > 0;
   const ddosActive = (data.ddosTimeSeries ?? []).length > 0; // always on
   const botActive = !!(ap["botManagementConfig"]);
   const apiShieldActive = !!(ap["apiShieldEnabled"]);
   const pageShieldActive = !!(ap["pageShieldEnabled"]);
-  const rateLimitActive = (data.rateLimitRules ?? []).filter((r) => r.enabled).length > 0;
+  const rateLimitSummary = rateLimitCoverage({
+    legacy: data.rateLimitRules ?? [],
+    rules: data.customWafRules ?? [],
+  });
+  const rateLimitUnknown = Boolean(errors.customWafRules) && Boolean(errors.rateLimitRules);
+  const rateLimitPartial = Boolean(errors.customWafRules) !== Boolean(errors.rateLimitRules);
+  const rateLimitActive = !rateLimitUnknown && rateLimitSummary.active > 0;
 
   const detectionTools = [
-    { label: "Web app exploits", icon: <Shield size={14} />, active: wafEnabled,      count: (data.wafManagedRules ?? []).filter((r) => r.enabled).length, desc: "WAF Managed Rules" },
-    { label: "DDoS attacks",     icon: <Zap size={14} />,    active: ddosActive,      count: null, desc: "Always-on L3/L4/L7" },
-    { label: "Bot traffic",      icon: <Bot size={14} />,     active: botActive,       count: null, desc: "Bot Management" },
-    { label: "API abuse",        icon: <Code2 size={14} />,   active: apiShieldActive, count: null, desc: "API Shield" },
-    { label: "Client-side abuse",icon: <FileSearch size={14} />, active: pageShieldActive, count: (ap["pageShieldScripts"] as unknown[])?.length ?? 0, desc: "Page Shield" },
-    { label: "Rate limiting",    icon: <CreditCard size={14} />, active: rateLimitActive, count: (data.rateLimitRules ?? []).filter((r) => r.enabled).length, desc: "Rate Limit Rules" },
+    { label: "Web app exploits", icon: <Shield size={14} />, active: wafEnabled,      count: managedWafListed.length, desc: "Managed WAF Rulesets (listed)", unavailable: false, partial: false },
+    { label: "DDoS attacks",     icon: <Zap size={14} />,    active: ddosActive,      count: null, desc: "Always-on L3/L4/L7", unavailable: false, partial: false },
+    { label: "Bot traffic",      icon: <Bot size={14} />,     active: botActive,       count: null, desc: "Bot Management", unavailable: false, partial: false },
+    { label: "API abuse",        icon: <Code2 size={14} />,   active: apiShieldActive, count: null, desc: "API Shield", unavailable: false, partial: false },
+    { label: "Client-side abuse",icon: <FileSearch size={14} />, active: pageShieldActive, count: (ap["pageShieldScripts"] as unknown[])?.length ?? 0, desc: "Page Shield", unavailable: false, partial: false },
+    { label: "Rate limiting",    icon: <CreditCard size={14} />, active: rateLimitActive, count: rateLimitUnknown ? null : rateLimitSummary.active, desc: rateLimitPartial ? "Rate Limit Rules (partial)" : "Rate Limit Rules", unavailable: rateLimitUnknown, partial: rateLimitPartial },
   ];
 
   return (
@@ -155,7 +157,7 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
               <div className="min-w-0">
                 <p className="text-xs font-semibold text-cf-navy truncate">{tool.label}</p>
                 <p className={`text-[10px] mt-0.5 ${tool.active ? "text-green-600 font-semibold" : "text-cf-gray-400"}`}>
-                  {tool.active ? "Active" : "Not active"}
+                  {tool.unavailable ? "Unavailable" : tool.active ? "Active" : "Not active"}
                   {tool.count !== null && tool.count > 0 && ` · ${tool.count}`}
                 </p>
                 <p className="text-[10px] text-cf-gray-400">{tool.desc}</p>
@@ -202,16 +204,20 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
               <span className="text-cf-gray-600">API Shield</span>
               <BoolBadge val={data.apiShieldEnabled} />
             </div>
-            {tlsKeyExchangeBreakdown.length > 0 && (
-              <div className="flex items-center justify-between">
-                <span className="text-cf-gray-600 flex items-center gap-1">
-                  <Atom size={12} className="text-purple-500" /> PQC Adoption
+            <div className="flex items-center justify-between">
+              <span className="text-cf-gray-600 flex items-center gap-1">
+                <Atom size={12} className="text-purple-500" /> Visitor → Edge PQC
+              </span>
+              {pqcSummary.status === "measured" && pqcSummary.adoptionPct !== null ? (
+                <span className={`text-xs font-semibold ${pqcSummary.adoptionPct > 0 ? "text-purple-700" : "text-cf-gray-500"}`}>
+                  {pqcSummary.adoptionPct}%
                 </span>
-                <span className={`text-xs font-semibold ${pqcAdoptionPct > 0 ? "text-purple-700" : "text-cf-gray-400"}`}>
-                  {pqcAdoptionPct}%
+              ) : (
+                <span className="text-xs font-medium text-cf-gray-400">
+                  {pqcSummary.status === "unavailable" ? "Unavailable" : "N/A"}
                 </span>
-              </div>
-            )}
+              )}
+            </div>
           </div>
         </div>
 
@@ -272,55 +278,115 @@ export default function SecurityPostureSection({ data }: { data: AppSecData }) {
           )}
         </div>
 
-        {/* Post-Quantum Cryptography (PQC) readiness */}
-        {tlsKeyExchangeBreakdown.length > 0 && (
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+        {/* Post-Quantum Cryptography (PQC) — scope-bounded view */}
+        <div data-testid="pqc-panel" className="grid grid-cols-1 lg:grid-cols-2 gap-4 mb-4">
+          {pqcSummary.status === "measured" && pqcPieData.length > 0 ? (
             <PieBreakdownChart
               data={pqcPieData}
-              title="Key Exchange Group — Applicable Handshakes"
-              subtitle={`Hybrid PQC vs classical, among the ${pqcApplicableCoveragePct}% of handshakes where a key exchange group applies`}
+              title="Visitor → Cloudflare Key Exchange (Known Groups)"
+              subtitle={`Hybrid PQC vs classical across the ${pqcSummary.knownGroupCoveragePct}% of visitor requests with a recorded key exchange group`}
               colors={PQC_COLORS}
               height={220}
               legendPosition="bottom"
             />
-            <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5">
-              <div className="flex items-center gap-2 mb-1">
-                <Atom size={14} className="text-purple-600" />
-                <h3 className="text-sm font-semibold text-cf-navy">Post-Quantum Cryptography Readiness</h3>
-              </div>
-              <p className="text-xs text-cf-gray-500 mb-4">
-                Hybrid post-quantum key exchange (X25519MLKEM768 / X25519Kyber768Draft00) combines a classical
-                ECDH exchange with a quantum-resistant KEM (ML-KEM-768, FIPS 203). Cloudflare enables this on
-                the edge by default — adoption reflects client (browser) support, not a zone configuration gap.
-              </p>
-              <div className="flex items-baseline gap-2 mb-1">
-                <span className="text-3xl font-black text-purple-700">{pqcAdoptionPct}%</span>
-                <span className="text-xs text-cf-gray-500">of applicable TLS handshakes used a PQC-hybrid key exchange group</span>
-              </div>
-              {pqcApplicableCoveragePct < 100 && (
-                <p className="text-[11px] text-cf-gray-400 mb-4">
-                  {pqcApplicableCoveragePct}% of all traffic negotiated a key exchange group at all — the rest was
-                  plaintext HTTP, TLS 1.2 with static ciphers, or resumed sessions, where this metric doesn't apply.
+          ) : (
+            <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5 flex flex-col justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-cf-navy mb-1">Visitor → Cloudflare Key Exchange</h3>
+                <p className="text-xs text-cf-gray-500 leading-relaxed">
+                  {pqcSummary.status === "unavailable"
+                    ? "Key exchange group telemetry (clientTLSKeyExchangeGroup) could not be fetched for this period. Unavailable data is not counted as 0%."
+                    : "No visitor requests in this period recorded a known TLS key exchange group (all observed traffic was plaintext HTTP, TLS 1.2 without an ephemeral group, or resumed sessions), so PQC share cannot be calculated."}
                 </p>
-              )}
-              <div className={pqcApplicableCoveragePct < 100 ? "space-y-2" : "space-y-2 mt-4"}>
+              </div>
+              <p className="text-[11px] text-cf-gray-400 mt-4">
+                Source: Cloudflare HTTP Requests GraphQL (<code className="font-mono">clientTLSKeyExchangeGroup</code>, request-weighted).
+              </p>
+            </div>
+          )}
+
+          <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5">
+            <div className="flex items-center gap-2 mb-1">
+              <Atom size={14} className="text-purple-600" />
+              <h3 className="text-sm font-semibold text-cf-navy">Visitor → Cloudflare PQC Key Exchange</h3>
+            </div>
+            <p className="text-xs text-cf-gray-500 mb-3">
+              Measures hybrid post-quantum key agreement on visitor-to-Cloudflare TLS 1.3 requests using{" "}
+              <span className="font-mono">X25519MLKEM768</span> (standardized ML-KEM) or{" "}
+              <span className="font-mono">X25519Kyber768Draft00</span> (obsolete draft). Request-weighted — not distinct TLS handshakes.
+            </p>
+
+            {pqcSummary.status === "measured" && pqcSummary.adoptionPct !== null ? (
+              <>
+                <div className="flex items-baseline gap-2 mb-1">
+                  <span className="text-3xl font-black text-purple-700">{pqcSummary.adoptionPct}%</span>
+                  <span className="text-xs text-cf-gray-500">
+                    of visitor requests with a known key exchange group used hybrid PQC
+                  </span>
+                </div>
+                {pqcSummary.legacyKyberPct !== null && pqcSummary.legacyKyberPct > 0 && (
+                  <p className="text-[11px] text-amber-700 mb-1">
+                    Breakdown: {pqcSummary.mlkemPct}% standardized ML-KEM · {pqcSummary.legacyKyberPct}% obsolete Kyber draft.
+                  </p>
+                )}
+                {pqcSummary.unknownGroupPct !== null && pqcSummary.unknownGroupPct > 0 && (
+                  <p className="text-[11px] text-cf-gray-500 mb-3">
+                    {pqcSummary.unknownGroupPct}% of observed requests had no recorded key exchange group ({pqcSummary.knownGroupCoveragePct}% known; HTTP, TLS 1.2 static ciphers, or resumed sessions).
+                  </p>
+                )}
+              </>
+            ) : (
+              <div className="flex items-baseline gap-2 mb-3">
+                <span className="text-2xl font-black text-cf-gray-400">
+                  {pqcSummary.status === "unavailable" ? "Unavailable" : "Not applicable"}
+                </span>
+                <span className="text-xs text-cf-gray-500">
+                  {pqcSummary.status === "unavailable"
+                    ? "telemetry query failed for this period"
+                    : "no requests with a known key exchange group"}
+                </span>
+              </div>
+            )}
+
+            {tlsKeyExchangeBreakdown.length > 0 && (
+              <div className="space-y-2 mb-4">
                 {tlsKeyExchangeBreakdown.slice(0, 6).map((k) => (
                   <div key={k.group}>
                     <div className="flex justify-between text-xs mb-0.5">
-                      <span className={`font-mono ${k.isPqc ? "font-semibold text-purple-700" : k.isUnknown ? "text-cf-gray-400 italic" : "text-cf-gray-600"}`}>
-                        {k.isPqc ? `${k.group} (PQC)` : keyExchangeGroupLabel(k.group, k.isUnknown)}
+                      <span className={`font-mono ${k.pqcClass === "mlkem" ? "font-semibold text-purple-700" : k.pqcClass === "legacy-kyber" ? "font-semibold text-amber-700" : k.isUnknown ? "text-cf-gray-400 italic" : "text-cf-gray-600"}`}>
+                        {keyExchangeGroupLabel(k.group, k.pqcClass, k.isUnknown)}
                       </span>
                       <span className="text-cf-gray-500">{formatNumber(k.requests)} ({k.pct}%)</span>
                     </div>
                     <div className="h-1.5 bg-cf-gray-100 rounded-full overflow-hidden">
-                      <div className="h-full rounded-full" style={{ width: `${k.pct}%`, backgroundColor: k.isPqc ? "#7C3AED" : k.isUnknown ? "#D1D5DB" : "#9CA3AF" }} />
+                      <div
+                        className="h-full rounded-full"
+                        style={{
+                          width: `${k.pct}%`,
+                          backgroundColor: k.pqcClass === "mlkem" ? "#7C3AED" : k.pqcClass === "legacy-kyber" ? "#D97706" : k.isUnknown ? "#D1D5DB" : "#9CA3AF",
+                        }}
+                      />
                     </div>
                   </div>
                 ))}
               </div>
+            )}
+
+            <div className="border-t border-cf-gray-100 pt-3 space-y-1.5 text-[11px] text-cf-gray-500">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-cf-navy">Cloudflare → origin key exchange</span>
+                <span className="font-mono text-[10px] uppercase tracking-wide text-cf-gray-400">Not measured</span>
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-medium text-cf-navy">Origin PQ authentication (ML-DSA AOP / COTS)</span>
+                <span className="font-mono text-[10px] uppercase tracking-wide text-cf-gray-400">Not measured</span>
+              </div>
+              <p className="text-[11px] text-cf-gray-400 pt-1">
+                Edge certificates in this report do not establish post-quantum signatures. Cloudflare CA targets Q1 2027 for its first production Merkle Tree Certificates.
+              </p>
             </div>
           </div>
-        )}
+        </div>
 
         {/* Certificates */}
         <CertificateTable certs={certificates} />

@@ -54,13 +54,11 @@ export default function OverviewSection({ data }: { data: AppSecData }) {
           color="blue"
         />
         <StatCard
-          title="Threats Blocked"
-          value={formatNumber(summary.totalThreatsBlocked)}
-          subtitle="WAF + DDoS combined"
+          title="Firewall Block Events"
+          value={summary.totalThreatsBlocked == null ? "Unavailable" : formatNumber(summary.totalThreatsBlocked)}
+          subtitle={summary.totalThreatsChallenged == null ? "Block actions only" : `${formatNumber(summary.totalThreatsChallenged)} separate challenge events`}
           icon={<Shield size={18} />}
           color="orange"
-          trend="up"
-          trendLabel="Protected by Cloudflare"
         />
         <StatCard
           title="DDoS Mitigated"

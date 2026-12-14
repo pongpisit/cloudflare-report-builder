@@ -210,7 +210,7 @@ export default function ApiShieldSection({ data }: Props) {
             { label: "API Requests",     value: formatNumber(totalApiRequests), sub: `${apiPct}% of total traffic`,  color: "#3B82F6" },
             { label: "API Bandwidth",    value: formatBytes(totalApiBytes),     sub: "Served to API clients",        color: "#F6821F" },
             { label: "Error Rate",       value: `${errorRate}%`,               sub: "4xx + 5xx responses",          color: parseFloat(errorRate) > 5 ? "#EF4444" : "#10B981" },
-            { label: "Endpoints Found",  value: formatNumber(apiOperations.length), sub: apiSchemas.length > 0 ? `${apiSchemas.length} schema(s) uploaded` : "No schemas uploaded", color: "#8B5CF6" },
+            { label: "Endpoints Found",  value: formatNumber(apiOperationsTotalCount || apiOperations.length), sub: apiSchemas.length > 0 ? `${apiSchemas.length} schema(s) uploaded` : "No schemas uploaded", color: "#8B5CF6" },
           ].map((kpi) => (
             <div key={kpi.label} className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-4">
               <p className="text-[10px] font-semibold text-cf-gray-500 uppercase tracking-wide mb-1">{kpi.label}</p>

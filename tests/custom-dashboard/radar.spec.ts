@@ -56,6 +56,29 @@ test("Cloudflare's own coverage statement is kept for briefings that have one, a
 
 const item = (over: { title?: string; link?: string; pub?: string; body?: string } = {}) => `<item><title>${over.title ?? "Title"}</title><link>${over.link ?? "https://radar.cloudflare.com/zero-wire/x"}</link><pubDate>${over.pub ?? "Tue, 17 Nov 2026 00:00:00 GMT"}</pubDate><content:encoded><![CDATA[${over.body ?? "<p><strong>Label</strong> · Last reviewed <time datetime=\"2026-11-17\">Nov 17</time></p><p>A summary sentence long enough to keep.</p><h2>Risk</h2><p>A risk.</p><h2>Recommended action</h2><p>Update it.</p>"}]]></content:encoded></item>`;
 
+test("same-day posts are ordered by time and duplicate URLs only count once", () => {
+  const older = item({ title: "Older", pub: "Tue, 17 Nov 2026 08:00:00 GMT" });
+  const other = item({ title: "Other", link: "https://radar.cloudflare.com/zero-wire/other", pub: "Tue, 17 Nov 2026 12:00:00 GMT" });
+  const latest = item({ title: "Latest", pub: "Tue, 17 Nov 2026 16:00:00 GMT" });
+  expect(parseZeroWire(`<rss><channel>${older}${other}${latest}</channel></rss>`).map(b => b.title)).toEqual(["Latest", "Other"]);
+});
+
+test("coverage keeps the qualification even when it exceeds the old excerpt limit", () => {
+  const coverage = `${"Cloudflare Access can reduce exposure while patching. ".repeat(8)}This does not fix the vulnerability.`;
+  const body = `<h2>Cloudflare coverage</h2><h3>Service status</h3><p>Not impacted.</p><h3>Product coverage</h3><p>${coverage}</p>`;
+  const [briefing] = parseZeroWire(`<rss><channel>${item({ body })}</channel></rss>`);
+  expect(briefing.coverage).toBe(coverage);
+});
+
+test("Recommended actions heading (plural, as served by the live Zero Wire feed) is extracted", () => {
+  const plural = item({
+    title: "IIS auth bypass",
+    body: "<p><strong>Prioritize patching</strong></p><p>A path equivalence flaw.</p><h2>Risk</h2><p>High.</p><h2>Recommended actions</h2><p>Install the December 2026 Microsoft security update immediately.</p>",
+  });
+  const [briefing] = parseZeroWire(`<rss><channel>${plural}</channel></rss>`);
+  expect(briefing.action).toBe("Install the December 2026 Microsoft security update immediately.");
+});
+
 test("hostile feed content is neutralised: markup, scripts, entities, prompts and off-site links", () => {
   const evil = parseZeroWire(`<rss><channel>${item({
     title: "<script>alert(1)</script>Evil &lt;b&gt;title&lt;/b&gt;",
@@ -90,12 +113,13 @@ function respond(body: string, init: { status?: number; type?: string } = {}) {
   };
 }
 
-test("fetching returns the three newest briefings, caches them, and reports every failure as unavailable", async () => {
+test("fetching returns the five newest briefings, caches them, and reports every failure as unavailable", async () => {
   resetRadarCacheForTest();
   let calls = 0;
   const counting = async (url: string | URL | Request, options?: RequestInit) => { calls++; return respond(REAL)(url, options); };
   const first = await fetchRadarBriefings(1_000, counting as never);
-  expect(first.ok && first.briefings.map(b => b.title)).toEqual(["Java4Shell: remote code execution in OpenJDK", "React Server Components typed-array RCE", "*sshole: OpenSSH password bypass on musl Linux"]);
+  expect(first.ok && first.briefings).toHaveLength(5);
+  expect(first.ok && first.briefings).toEqual(parseZeroWire(REAL).slice(0, 5));
   await fetchRadarBriefings(1_000 + 60_000, counting as never);
   expect(calls).toBe(1);
   await fetchRadarBriefings(1_000 + 6 * 60_000, counting as never);

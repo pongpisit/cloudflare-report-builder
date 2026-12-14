@@ -18,6 +18,7 @@
 import type { AppSecData, ZeroTrustData } from "../types";
 import type { MagicTransitData } from "../../../../shared/magic-transit";
 import { consolidateMtTunnels } from "../../../../shared/magic-transit-tunnels";
+import { summarizeVisitorPqc } from "../../../../shared/pqc";
 
 /** Reduced, script-free fallback only when the complete React bundle is unavailable. */
 export function renderMtFullReport(data: MagicTransitData, p: FullReportParams): string {
@@ -283,12 +284,12 @@ export function renderAppsecFullReport(appsec: AppSecData, p: FullReportParams):
     "traffic",
     "Traffic & Performance",
     kpiGrid([
-      { label: "Total Requests", value: fmtNum(s.totalRequests), sub: `${fmtNum(s.uniqueVisitors)} unique visitors` },
+      { label: "Total Requests", value: fmtNum(s.totalRequests), sub: typeof s.uniqueVisitors === "number" && s.uniqueVisitors > 0 ? `${fmtNum(s.uniqueVisitors)} unique visitors` : `${fmtBytes(s.totalBandwidthBytes)} served` },
       { label: "Bandwidth", value: fmtBytes(s.totalBandwidthBytes), sub: `${fmtBytes(s.cachedBandwidthBytes)} cached` },
       { label: "Cache Hit Rate", value: fmtPct(s.cacheHitRatePct), sub: `bytes: ${fmtPct(s.cacheBandwidthHitRatePct)}` },
       { label: "Avg TTFB", value: ttfbAvg > 0 ? `${ttfbAvg} ms` : "N/A", sub: `origin: ${Math.round(s.avgOriginResponseTimeMs ?? 0)} ms` },
       { label: "Encrypted Requests", value: fmtNum(s.encryptedRequests) },
-      { label: "Total Threats", value: fmtNum(s.totalThreatsBlocked), sub: `of ${fmtNum(s.totalThreats)} flagged` },
+      { label: "Firewall Block Events", value: s.totalThreatsBlocked == null ? "Unavailable" : fmtNum(s.totalThreatsBlocked), sub: s.totalThreatsChallenged == null ? "Block actions only" : `${fmtNum(s.totalThreatsChallenged)} separate challenge events` },
     ]) +
     "<h3>Requests per day</h3>" +
     barChart((appsec.requestsTimeSeries ?? []).map((d: any) => ({ date: d.date, value: d.requests })), "#ba0816") +
@@ -369,23 +370,55 @@ export function renderAppsecFullReport(appsec: AppSecData, p: FullReportParams):
   ));
 
   // 6. Technology — TLS / PQC / protocols
-  const pqcRows = (appsec.tlsKeyExchangeBreakdown ?? []).filter((k: any) => k.isPqc);
-  const pqcPct = typeof appsec.pqcAdoptionPct === "number" ? appsec.pqcAdoptionPct : null;
+  const pqcUnavailable = Boolean((appsec.errors as Record<string, string> | undefined)?.tlsKeyExchange) || appsec.pqcStatus === "unavailable";
+  const pqc = summarizeVisitorPqc(appsec.tlsKeyExchangeBreakdown, { unavailable: pqcUnavailable });
+  const pqcKpi =
+    pqc.status === "unavailable"
+      ? kpiGrid([
+          { label: "Visitor → Edge PQC Key Exchange", value: "Unavailable", sub: "telemetry unavailable for this period" },
+          { label: "Cloudflare → Origin & Certificates", value: "Not measured", sub: "origin key exchange & PQ auth not queried" },
+        ])
+      : pqc.status === "no-applicable-requests"
+        ? kpiGrid([
+            { label: "Visitor → Edge PQC Key Exchange", value: "N/A", sub: "no visitor requests recorded a known key exchange group" },
+            { label: "Cloudflare → Origin & Certificates", value: "Not measured", sub: "origin key exchange & PQ auth not queried" },
+          ])
+        : kpiGrid([
+            {
+              label: "Visitor → Edge PQC Key Exchange",
+              value: fmtPct(pqc.adoptionPct ?? 0),
+              sub: pqc.legacyKyberPct && pqc.legacyKyberPct > 0
+                ? `of visitor requests with a known group (${fmtPct(pqc.mlkemPct ?? 0)} ML-KEM, ${fmtPct(pqc.legacyKyberPct)} obsolete Kyber draft)`
+                : "of visitor requests with a known key exchange group",
+            },
+            {
+              label: "Requests Without Recorded Group",
+              value: fmtPct(pqc.unknownGroupPct ?? 0),
+              sub: "HTTP, TLS 1.2 static ciphers, or resumed sessions",
+            },
+            { label: "Cloudflare → Origin & Certificates", value: "Not measured", sub: "origin PQC & PQ cert auth not verified here" },
+          ]);
+  const pqcNote =
+    pqc.status === "unavailable"
+      ? "Visitor-to-Cloudflare key exchange telemetry was unavailable for this period. Origin key exchange (Automatic Key Exchange) and post-quantum certificate authentication (ML-DSA origin auth; Cloudflare CA Merkle Tree Certificates targeted for Q1 2027) are not measured."
+      : pqc.status === "no-applicable-requests"
+        ? "No visitor requests recorded a known key exchange group in this period, so visitor-to-Cloudflare hybrid PQC share is not applicable. Origin PQC and post-quantum certificate authentication are not measured."
+        : pqc.pqcRequests === 0
+          ? "0% of visitor requests with a known key exchange group used hybrid PQC (ML-KEM / obsolete Kyber draft). This covers visitor-to-Cloudflare key agreement only; origin PQC and post-quantum certificate authentication are not measured."
+          : "Measures visitor-to-Cloudflare HTTP requests with a known key exchange group (not distinct TLS handshakes). X25519MLKEM768 is standardized ML-KEM; X25519Kyber768Draft00 is obsolete. Origin key exchange and post-quantum certificate authentication (including Cloudflare CA Merkle Tree Certificates, targeted Q1 2027) are not measured in this report.";
   sections.push(section(
     "tech",
     "Technology — TLS, PQC & Protocols",
-    (pqcPct !== null
-      ? kpiGrid([{ label: "PQC Adoption", value: fmtPct(pqcPct), sub: "hybrid post-quantum key exchange share" }])
-      : "") +
+    pqcKpi +
     "<h3>TLS versions</h3>" +
     rankedTable([{ h: "TLS" }, { h: "Requests", align: "right" }],
       (appsec.tlsVersionBreakdown ?? []).map((t: any) => ({ label: t.version ?? t.tlsVersion ?? "—", values: [t.requests], sortValue: t.requests }))) +
-    "<h3>Key exchange groups (PQC highlighted)</h3>" +
+    "<h3>Visitor → Cloudflare key exchange groups</h3>" +
     table(
       [{ h: "Group" }, { h: "Requests", align: "right" }, { h: "Share", align: "right" }],
-      (appsec.tlsKeyExchangeBreakdown ?? []).map((k: any) => ({
+      pqc.breakdown.map((k) => ({
         cells: [
-          `${esc(k.group)}${k.isPqc ? ' <strong style="color:#ba0816">PQC</strong>' : ""}${k.isUnknown ? ' <span style="color:#5d5e65">(n/a — not negotiated)</span>' : ""}`,
+          `${esc(k.group)}${k.pqcClass === "mlkem" ? ' <strong style="color:#6d28d9">PQC (ML-KEM)</strong>' : k.pqcClass === "legacy-kyber" ? ' <strong style="color:#b45309">PQC (Obsolete Kyber draft)</strong>' : ""}${k.isUnknown ? ' <span style="color:#5d5e65">(no key exchange group recorded)</span>' : ""}`,
           fmtNum(k.requests),
           fmtPct(k.pct),
         ],
@@ -397,9 +430,7 @@ export function renderAppsecFullReport(appsec: AppSecData, p: FullReportParams):
     "<h3>HTTP methods</h3>" +
     rankedTable([{ h: "Method" }, { h: "Requests", align: "right" }],
       (appsec.httpMethodBreakdown ?? []).map((m: any) => ({ label: m.method ?? "—", values: [m.requests], sortValue: m.requests }))),
-    pqcRows.length === 0
-      ? "No hybrid post-quantum key exchanges were observed in this period — PQC adoption is 0% among negotiated TLS handshakes."
-      : "X25519MLKEM768 / X25519Kyber768Draft00 are hybrid post-quantum groups; adoption depends on client browser support."
+    pqcNote
   ));
 
   // 7. HTTP status & content

@@ -10,6 +10,7 @@
 
 import type { Context } from "hono";
 import type { Env, AppSecData } from "../types";
+import { wafInventory } from "../../../../shared/waf-inventory";
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1e12) return `${(bytes / 1e12).toFixed(1)} TB`;
@@ -56,7 +57,8 @@ const EXCLUDED_SOURCES = new Set(["dlp", "sanitycheck", "unknown", ""]);
 function buildPrompt(appsec: AppSecData, isPoc: boolean): { system: string; user: string } {
   const ap = appsec as AppSecData & Record<string, unknown>;
   const { summary, meta, certificates, wafTopRules, ddosTimeSeries, botScoreBreakdown } = ap;
-  const cipherSuites = ap["cipherSuites"] as string[] | undefined ?? [];
+  const cipherSuites = ap["cipherSuites"] as string[] | undefined;
+  const errors = appsec.errors;
 
   // ── Period ────────────────────────────────────────────────────────────────
   const actualDays = (meta as unknown as Record<string, number>)["days"] ?? 30;
@@ -110,7 +112,7 @@ function buildPrompt(appsec: AppSecData, isPoc: boolean): { system: string; user
   // Managed rulesets only (the list also holds DDoS, rate-limit and cache objects); custom rules are counted separately.
   const wafRulesCount   = ((ap["wafManagedRules"] as Array<{ phase?: string; name?: string }> | undefined) ?? [])
     .filter(r => /firewall_managed$/.test(r.phase ?? "") && r.name !== "default");
-  const rateLimitRules  = ap["rateLimitRules"] as unknown[] | undefined ?? [];
+  const rateLimits = wafInventory(appsec).rateLimit;
   const wafAttackClassification = ap["wafAttackClassification"] as Array<{ category: string; count: number }> | undefined ?? [];
 
   // ── DDoS ──────────────────────────────────────────────────────────────────
@@ -165,7 +167,7 @@ function buildPrompt(appsec: AppSecData, isPoc: boolean): { system: string; user
   const alwaysHttps   = ap["alwaysHttps"] as boolean | undefined ?? false;
   const sslMode       = ap["sslMode"] as string | undefined ?? "N/A";
   const expiringSoon  = certificates.filter((c) => c.daysUntilExpiry >= 0 && c.daysUntilExpiry < 30).length;
-  const strongCiphers = cipherSuites.filter((c) => c.includes("CHACHA20") || c.includes("AES256") || c.includes("AES-256")).length;
+  const strongCiphers = (cipherSuites ?? []).filter((c) => c.includes("CHACHA20") || c.includes("AES256") || c.includes("AES-256")).length;
 
   // ── Email security ────────────────────────────────────────────────────────
   const email = ap["emailSecurity"] as {
@@ -180,9 +182,8 @@ function buildPrompt(appsec: AppSecData, isPoc: boolean): { system: string; user
   const emailIssues   = email?.issues?.slice(0, 4) ?? [];
 
   // ── DNS ───────────────────────────────────────────────────────────────────
-  const dns = ap["dnsRecordSummary"] as { totalRecords: number; proxiedCount: number; dnsOnlyCount: number } | undefined;
+  const dns = appsec.dnsRecordSummary;
   const dnsQueries = (ap["dnsQueryTimeSeries"] as Array<{ count: number }> | undefined ?? []).reduce((s, d) => s + d.count, 0);
-  const dnsProxiedPct = dns ? Math.round((dns.proxiedCount / Math.max(dns.totalRecords, 1)) * 100) : 0;
 
   // ── Page Shield ───────────────────────────────────────────────────────────
   const pageShield     = ap["pageShieldScripts"] as Array<{ js_integrity_score?: number; malware_score?: number }> | undefined ?? [];
@@ -213,23 +214,20 @@ function buildPrompt(appsec: AppSecData, isPoc: boolean): { system: string; user
   const badPoints:  string[] = [];
   const nextSteps:  string[] = [];
 
-  if (totalBlocked > 0) goodPoints.push(`${formatNum(totalBlocked)} threats actively blocked (${pct(totalBlocked, totalReqs)} of traffic)`);
-  if (cacheReqPct >= 70) goodPoints.push(`Strong cache hit rate of ${cacheReqPct}% reduces origin load significantly`);
+  if (totalBlocked != null && totalBlocked > 0) goodPoints.push(`${formatNum(totalBlocked)} firewall block events`);
   if (tls13On)           goodPoints.push("TLS 1.3 enabled — latest encryption standard active");
   if (alwaysHttps)       goodPoints.push("Always HTTPS enforced — all traffic encrypted");
   if (http3On)           goodPoints.push("HTTP/3 (QUIC) enabled — improved connection performance");
   if (brotliOn)          goodPoints.push("Brotli compression active — reduced transfer sizes");
-  if (wafRulesCount.length > 0) goodPoints.push(`${wafRulesCount.length} WAF rulesets deployed`);
   if (email?.usingCloudflareEmailSecurity) goodPoints.push("Cloudflare Email Security active — MX routed through Cloudflare");
   if (expiringSoon === 0 && certificates.length > 0) goodPoints.push("All certificates healthy — none expiring within 30 days");
   if (leakedCredCheck.enabled) goodPoints.push("Leaked Credential Check active — login requests screened against known breached password databases");
   if (aiSecurityForApps.enabled) goodPoints.push("AI Security for Apps active — LLM-facing endpoints screened for PII exposure and prompt injection");
   if (contentScanning.enabled) goodPoints.push("Malicious Upload scanning (Content Scanning) active on file upload endpoints");
 
-  if (cacheReqPct < 40)          badPoints.push(`Low cache hit rate (${cacheReqPct}%) — most requests hitting origin`);
   if (!tls13On)                   badPoints.push("TLS 1.3 not enabled — using older encryption");
   if (!alwaysHttps)               badPoints.push("Always HTTPS not enforced — plain HTTP connections possible");
-  if (rateLimitRules.length === 0) badPoints.push("No rate limiting rules configured — APIs/login endpoints unprotected against abuse");
+  if (!rateLimits.partial && rateLimits.active === 0) badPoints.push("No enabled rate limiting rules in the zone inventory");
   if (dmarcPolicy === "none" || dmarcPolicy === "")
                                    badPoints.push(`DMARC policy is "${dmarcPolicy || "missing"}" — email spoofing risk`);
   if (spfPolicy.includes("~all")) badPoints.push("SPF uses ~all (softfail) instead of -all (reject) — phishing risk");
@@ -243,8 +241,6 @@ function buildPrompt(appsec: AppSecData, isPoc: boolean): { system: string; user
   if (!sensitiveDataDetectionDeployed) badPoints.push("Sensitive Data Detection not deployed — no automated scanning for exposed PII/financial data in responses");
   if (legacyExposedCredentialsDeployed) badPoints.push("Legacy Exposed Credentials Check still deployed — should be migrated to Leaked Credential Check");
   if (flaggedScripts > 0)         badPoints.push(`${flaggedScripts} suspicious scripts flagged by Page Shield`);
-  if (dnsProxiedPct < 60 && (dns?.totalRecords ?? 0) > 0)
-                                   badPoints.push(`Only ${dnsProxiedPct}% of DNS records proxied through Cloudflare — attack surface exposed`);
   if (!earlyHintsOn)              badPoints.push("Early Hints (103) disabled — LCP optimization opportunity missed");
   if (botTrafficPct > 30)         badPoints.push(`High automated traffic: ${botTrafficPct}% of requests are bots/likely bots`);
   if (aiCrawlerSummary && aiCrawlerSummary.pctOfTotal > 5)
@@ -311,13 +307,13 @@ ${paragraph5}`;
   lines.push(``);
 
   lines.push(`=== SECURITY PROTECTION ===`);
-  lines.push(`Threats blocked (from exact httpRequests1dGroups.threats): ${formatNum(totalThreats)}`);
-  lines.push(`WAF + DDoS events total: ${formatNum(totalBlocked)}`);
-  lines.push(`DDoS L7 events mitigated: ${formatNum(totalDdos)}`);
+  lines.push(`HTTP analytics threats (not verified blocks): ${errors?.httpSeries ? "unavailable" : formatNum(totalThreats)}`);
+  lines.push(`Firewall block events: ${totalBlocked == null ? "unavailable" : formatNum(totalBlocked)}`);
+  lines.push(`L7 DDoS mitigation events (overlap with firewall telemetry): ${errors?.ddosSeries ? "unavailable" : formatNum(totalDdos)}`);
   lines.push(topDdosVector ? `Top DDoS vector: ${topDdosVector.vector} (${formatNum(topDdosVector.count)} events)` : `DDoS vector detail: not available`);
   lines.push(`Top WAF rule: ${topRuleLabel}`);
-  lines.push(`WAF rulesets deployed: ${wafRulesCount.length}`);
-  lines.push(`Rate limiting rules: ${rateLimitRules.length}`);
+  lines.push(`Managed WAF rulesets listed: ${errors?.wafManagedRules ? "unavailable" : wafRulesCount.length}; deployment not verified`);
+  lines.push(`Enabled rate limiting rules: ${rateLimits.partial ? "inventory incomplete" : rateLimits.active}`);
   lines.push(`Security events by service: ${topServices || "N/A"}`);
   if (wafAttackClassification.length > 0) {
     const topCats = wafAttackClassification.slice(0, 3)
@@ -354,7 +350,7 @@ ${paragraph5}`;
   lines.push(``);
 
   lines.push(`=== CDN & CACHE ===`);
-  lines.push(`Request cache hit rate: ${cacheReqPct}% (${cacheReqPct >= 70 ? "GOOD" : cacheReqPct >= 40 ? "MODERATE" : "LOW — NEEDS IMPROVEMENT"})`);
+  lines.push(`Request cache hit rate: ${errors?.httpSeries ? "unavailable" : totalReqs > 0 ? `${cacheReqPct}%` : "not applicable"}; not an origin contact metric`);
   lines.push(`Bandwidth cache hit rate: ${cacheBwPct}%`);
   lines.push(`Bandwidth saved from cache: ${formatBytes(cachedBytes)}`);
   lines.push(monthlySaving > 0 ? `Estimated monthly cost savings vs AWS equivalent: $${Math.round(monthlySaving).toLocaleString()}` : `Cost savings: not computed`);
@@ -365,9 +361,8 @@ ${paragraph5}`;
   lines.push(``);
 
   lines.push(`=== DNS ===`);
-  lines.push(`Total DNS records: ${dns?.totalRecords ?? 0} (${dns?.proxiedCount ?? 0} proxied [${dnsProxiedPct}%], ${dns?.dnsOnlyCount ?? 0} DNS-only)`);
+  lines.push(dns && !errors?.dnsRecordSummary ? `DNS inventory: ${dns.partial ? `${dns.scannedRecords ?? "unknown"} of ${dns.totalRecords} records inspected (partial)` : `${dns.totalRecords} records`} (${dns.proxiedCount} proxied, ${dns.dnsOnlyCount} DNS-only). Some record types cannot be proxied.` : "DNS inventory: unavailable");
   lines.push(`DNS query volume: ${formatNum(dnsQueries)} queries`);
-  lines.push(dnsProxiedPct < 60 ? `WARNING: Only ${dnsProxiedPct}% of records proxied — significant attack surface exposed` : `DNS proxy coverage: adequate`);
   lines.push(``);
 
   lines.push(`=== TLS & CERTIFICATES ===`);
@@ -375,10 +370,14 @@ ${paragraph5}`;
   lines.push(`Always HTTPS: ${alwaysHttps ? "enforced ✓" : "NOT enforced ✗"}`);
   lines.push(`SSL mode: ${sslMode}`);
   lines.push(`Certificates: ${certificates.length} managed, ${expiringSoon} expiring within 30 days${expiringSoon > 0 ? " ⚠ ACTION REQUIRED" : " ✓"}`);
-  lines.push(`Strong ciphers (AES-256/CHACHA20): ${strongCiphers} of ${cipherSuites.length}`);
-  const pqcAdoptionPct = ap["pqcAdoptionPct"] as number | undefined ?? 0;
-  if (pqcAdoptionPct > 0) {
-    lines.push(`Post-Quantum Cryptography (PQC) hybrid key exchange adoption: ${pqcAdoptionPct}% of applicable TLS handshakes (X25519MLKEM768) — client-side support, not a zone config gap`);
+  lines.push(`Strong ciphers: ${errors?.cipherSuites || !cipherSuites ? "unavailable" : cipherSuites.length === 0 ? "Cloudflare default" : `${strongCiphers} of ${cipherSuites.length} (AES-256/CHACHA20)`}`);
+  const pqcUnavailable = Boolean((ap["errors"] as Record<string, string> | undefined)?.tlsKeyExchange) || ap["pqcStatus"] === "unavailable";
+  const pqcAdoptionPct = ap["pqcAdoptionPct"] as number | null | undefined;
+  const pqcUnknownPct = ap["pqcUnknownPct"] as number | null | undefined;
+  if (pqcUnavailable) {
+    lines.push(`Visitor-to-Cloudflare PQC key exchange: unavailable for this period (origin PQC and post-quantum certificate authentication are not measured)`);
+  } else if (typeof pqcAdoptionPct === "number") {
+    lines.push(`Visitor-to-Cloudflare hybrid PQC key exchange: ${pqcAdoptionPct}% of visitor requests with a known key exchange group${typeof pqcUnknownPct === "number" && pqcUnknownPct > 0 ? ` (${pqcUnknownPct}% of requests had no recorded key exchange group)` : ""} — client-side support only; origin PQC and PQ certificates are not measured`);
   }
   lines.push(``);
 

@@ -354,8 +354,10 @@ export function renderAppsecEmail(appsec: AppSecData, p: ReportEmailParams): Ren
 
   const kpis: Kpi[] = [
     { label: "Total Requests", value: fmtNum(s.totalRequests ?? 0) },
-    { label: "Unique Visitors", value: fmtNum(s.uniqueVisitors ?? 0) },
-    { label: "Threats Blocked", value: fmtNum(s.totalThreatsBlocked ?? 0) },
+    ...(typeof s.uniqueVisitors === "number" && s.uniqueVisitors > 0
+      ? [{ label: "Unique Visitors", value: fmtNum(s.uniqueVisitors) }]
+      : [{ label: "Bandwidth Served", value: fmtBytes(s.totalBandwidthBytes ?? 0) }]),
+    { label: "Firewall Block Events", value: typeof s.totalThreatsBlocked === "number" ? fmtNum(s.totalThreatsBlocked) : "Unavailable" },
     { label: "Bot Traffic", value: `${Math.round(s.botTrafficPct ?? 0)}%` },
     { label: "Cache Hit Rate", value: `${Math.round(s.cacheHitRatePct ?? 0)}%` },
     { label: "Avg TTFB", value: avgTtfbMs > 0 ? `${avgTtfbMs} ms` : "N/A" },

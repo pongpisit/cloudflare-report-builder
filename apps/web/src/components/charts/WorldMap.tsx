@@ -47,6 +47,34 @@ function interpolateHex(a: string, b: string, t: number): string {
   return `#${r}${g}${bl}`;
 }
 
+/** Projection wrapper that drops projected points closer than `tolerance` px to the previous kept point. */
+function simplifiedProjection(projection: d3geo.GeoProjection, tolerance: number): d3geo.GeoStreamWrapper {
+  const minSquared = tolerance * tolerance;
+  return {
+    stream: (output) => {
+      let lastX = NaN, lastY = NaN;
+      let skipped: [number, number] | null = null;
+      return projection.stream({
+        point(x: number, y: number) {
+          if (Number.isNaN(lastX) || (x - lastX) ** 2 + (y - lastY) ** 2 >= minSquared) {
+            output.point(x, y); lastX = x; lastY = y; skipped = null;
+          } else skipped = [x, y];
+        },
+        lineStart() { lastX = NaN; skipped = null; output.lineStart(); },
+        // Keep the final point so open lines (graticule) still reach their end.
+        lineEnd() { if (skipped) output.point(skipped[0], skipped[1]); output.lineEnd(); },
+        polygonStart() { output.polygonStart(); },
+        polygonEnd() { output.polygonEnd(); },
+        sphere() { output.sphere?.(); },
+      });
+    },
+  };
+}
+
+const SPHERE = { type: "Sphere" } as const;
+const [[mapWest, mapNorth], [mapEast, mapSouth]] = d3geo.geoPath(d3geo.geoNaturalEarth1().scale(1).translate([0, 0])).bounds(SPHERE);
+const MAP_ASPECT = (mapEast - mapWest) / (mapSouth - mapNorth);
+
 export default function WorldMap({ data, height = 340, unit = "requests" }: Props) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(700);
@@ -55,14 +83,16 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
   } | null>(null);
 
   useEffect(() => {
-    if (!containerRef.current) return;
-    const ro = new ResizeObserver(() =>
-      setWidth(containerRef.current?.offsetWidth ?? 700)
-    );
-    ro.observe(containerRef.current);
-    setWidth(containerRef.current.offsetWidth ?? 700);
+    const container = containerRef.current;
+    if (!container) return;
+    const measure = () => { if (container.offsetWidth > 0) setWidth(container.offsetWidth); };
+    const ro = new ResizeObserver(measure);
+    ro.observe(container);
+    measure();
     return () => ro.disconnect();
   }, []);
+
+  const mapHeight = Math.min(height, width / MAP_ASPECT);
 
   const requestByNumeric = useMemo(() => {
     const m = new Map<string, { requests: number; code: string }>();
@@ -80,17 +110,19 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
     [requestByNumeric]
   );
 
-  const projection = useMemo(
-    () =>
-      d3geo
-        .geoNaturalEarth1()
-        .scale(width / 6.3)
-        .translate([width / 2, height / 2]),
-    [width, height]
+  const projection = useMemo(() => d3geo.geoNaturalEarth1().fitSize([width, mapHeight], SPHERE), [width, mapHeight]);
+
+  // A tenth of a pixel is more than enough for this map and dramatically
+  // reduces the path text embedded in offline HTML and print exports.
+  const pathGen = useMemo(
+    () => d3geo.geoPath().projection(projection).digits(1),
+    [projection]
   );
 
-  const pathGen = useMemo(
-    () => d3geo.geoPath().projection(projection),
+  // Drop nearby points from the grid and countries without data. Preserve
+  // the detailed outline for measured countries so small ones stay visible.
+  const contextGen = useMemo(
+    () => d3geo.geoPath(simplifiedProjection(projection, 0.5)).digits(1),
     [projection]
   );
 
@@ -104,33 +136,41 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
     return (collection as GeoJSON.FeatureCollection).features;
   }, [topo]);
 
-  const borders = useMemo(
-    () =>
-      topojson.mesh(
-        topo,
-        topo.objects.countries as GeometryCollection,
-        (a, b) => a !== b
-      ) as unknown as GeoJSON.Geometry,
-    [topo]
-  );
-
   const spherePath = useMemo(
-    () => pathGen({ type: "Sphere" } as unknown as GeoJSON.Geometry) ?? "",
+    () => pathGen(SPHERE) ?? "",
     [pathGen]
   );
 
   const graticule = useMemo(() => d3geo.geoGraticule()(), []);
   const graticulePath = useMemo(
-    () => pathGen(graticule) ?? "",
-    [pathGen, graticule]
+    () => contextGen(graticule) ?? "",
+    [contextGen, graticule]
   );
 
+  const countryId = (feature: GeoJSON.Feature) =>
+    String((feature as GeoJSON.Feature & { id?: string | number }).id ?? "").padStart(3, "0");
+
+  // All countries without data share one path.
+  const contextPath = useMemo(
+    () => countries.filter((f) => !requestByNumeric.has(countryId(f))).map((f) => contextGen(f) ?? "").join(""),
+    [countries, requestByNumeric, contextGen]
+  );
+
+  const mapLabel = useMemo(() => {
+    const top = [...data].sort((a, b) => b.requests - a.requests).slice(0, 5)
+      .map((r) => `${alpha2ToName(r.clientCountryName)} ${formatNumber(r.requests)}`);
+    return `World map of ${unit} by country${top.length ? `. Highest: ${top.join(", ")}` : ""}`;
+  }, [data, unit]);
+
   return (
-    <div ref={containerRef} className="relative w-full" style={{ height: height + 32 }}>
+    <div ref={containerRef} className="relative w-full" style={{ height: mapHeight + 32 }}>
       <svg
         width={width}
-        height={height}
-        style={{ display: "block" }}
+        height={mapHeight}
+        viewBox={`0 0 ${width} ${mapHeight}`}
+        role="img"
+        aria-label={mapLabel}
+        style={{ display: "block", maxWidth: "100%", height: "auto" }}
         onMouseLeave={() => setTooltip(null)}
       >
         {/* Ocean */}
@@ -138,12 +178,15 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
         {/* Graticule */}
         <path d={graticulePath} fill="none" stroke="#DBEAFE" strokeWidth={0.35} />
 
-        {/* Countries */}
+        {/* Countries without data share one path */}
+        <path d={contextPath} fill="#F5F5F4" stroke="#ffffff" strokeWidth={0.5} />
+
+        {/* Countries with data */}
         {countries.map((feature) => {
-          const rawId = (feature as GeoJSON.Feature & { id?: string | number }).id;
-          const numId = String(rawId ?? "").padStart(3, "0");
+          const numId = countryId(feature);
           const info = requestByNumeric.get(numId);
-          const fill = info ? scaleColor(info.requests, maxRequests) : "#F5F5F4";
+          if (!info) return null;
+          const fill = scaleColor(info.requests, maxRequests);
           const d = pathGen(feature);
           if (!d) return null;
           return (
@@ -152,7 +195,7 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
               d={d}
               fill={fill}
               stroke="#ffffff"
-              strokeWidth={0.3}
+              strokeWidth={0.5}
               style={{ cursor: info ? "pointer" : "default" }}
               onMouseEnter={(e) => {
                 if (info) {
@@ -171,8 +214,6 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
           );
         })}
 
-        {/* Country borders */}
-        <path d={pathGen(borders) ?? ""} fill="none" stroke="white" strokeWidth={0.5} />
         {/* Globe border */}
         <path d={spherePath} fill="none" stroke="#93C5FD" strokeWidth={1} />
       </svg>
@@ -186,7 +227,7 @@ export default function WorldMap({ data, height = 340, unit = "requests" }: Prop
           ))}
         </div>
         <span className="text-[10px] text-cf-gray-400">High</span>
-        <span className="text-[10px] text-cf-gray-400 ml-1">Requests (log scale)</span>
+        <span className="text-[10px] text-cf-gray-400 ml-1">{unit} (log scale)</span>
       </div>
 
       {/* Tooltip */}

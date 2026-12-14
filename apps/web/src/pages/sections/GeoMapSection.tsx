@@ -35,20 +35,20 @@ export default function GeoMapSection({ data }: Props) {
           <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 p-5 mb-4">
             <h3 className="text-sm font-semibold text-cf-navy mb-1">Request Volume by Country</h3>
             <p className="text-xs text-cf-gray-500 mb-4">
-              Darker orange = higher request volume. Hover to see country details.
+              Darker orange = higher request volume. <span className="print:hidden">Hover to see country details.</span>
             </p>
             <WorldMap data={countries} height={300} />
           </div>
 
           {/* Top Countries Table */}
-          <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 overflow-hidden">
+          <div className="bg-white rounded-xl shadow-sm border border-cf-gray-200 overflow-hidden print:overflow-visible">
             <div className="px-5 py-4 border-b border-cf-gray-100">
               <h3 className="text-sm font-semibold text-cf-navy">Top Countries by Request Volume</h3>
               <p className="text-xs text-cf-gray-500 mt-0.5">
                 Showing top {countries.length} countries — sorted by requests descending
               </p>
             </div>
-            <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: 400 }}>
+            <div className="overflow-auto max-h-[400px] print:max-h-none print:overflow-visible">
               <table className="w-full text-xs">
                 <thead>
                   <tr className="bg-cf-gray-50 text-cf-gray-500 uppercase tracking-wide text-[10px]">

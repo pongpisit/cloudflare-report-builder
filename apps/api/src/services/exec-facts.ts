@@ -12,7 +12,8 @@
 import type { AppSecData, ZeroTrustData } from "../types";
 import type { MagicTransitData } from "../../../../shared/magic-transit";
 import { rateLimitCoverage } from "../../../../shared/rate-limiting";
-import { LEAKED_CREDENTIAL_RESULTS } from "./cf-graphql";
+import { summarizeVisitorPqc } from "../../../../shared/pqc";
+import { formatAiCrawlerShare, LEAKED_CREDENTIAL_RESULTS } from "./cf-graphql";
 import { cleanText, type Fact, type FactPack, type SectionFacts, type Severity, type TopicFacts } from "./exec-summary";
 
 // ─── Formatting ───────────────────────────────────────────────────────────────
@@ -45,7 +46,7 @@ export interface Comparison { previous: Snapshot | null }
 /** Human labels for stable metric keys and risk codes (also used for risks that no longer apply). */
 const METRIC_LABELS: Record<string, string> = {
   aiCrawlerRequests: "AI crawler requests", wafAttackRated: "Requests rated attack or likely attack by the WAF score",
-  totalRequests: "Total requests", threatsBlocked: "Threats blocked", ddosMitigated: "DDoS-mitigated requests",
+  totalRequests: "Total requests", threatsBlocked: "Threats blocked", wafBlockedEvents: "Blocked firewall events", wafChallengedEvents: "Challenged firewall events", ddosMitigated: "DDoS-mitigated requests", ddosMitigationEvents: "DDoS mitigation events",
   botTrafficPct: "Automated traffic share (%)", cacheHitRatePct: "Cache hit rate (%)", accountTakeover: "Account-takeover signals",
   dnsProxiedPct: "Proxied DNS records (%)", expiringCerts: "Certificates expiring within 30 days", zombieApis: "Zombie API endpoints",
   riskyApis: "API endpoints with BOLA risk", highRecommendations: "High-priority recommendations",
@@ -56,9 +57,9 @@ const METRIC_LABELS: Record<string, string> = {
   probeSuccessPct: "Tunnel probe success (%)", tunnels: "Configured tunnels",
 };
 const RISK_LABELS: Record<string, string> = {
-  ato: "Account-takeover signals were detected", bola: "API endpoints flagged for BOLA risk", noauth: "API endpoints with missing or inconsistent authentication",
+  ato: "Account-takeover signals were detected", bola: "API endpoints flagged for BOLA risk", noauth: "API endpoints flagged for missing or mixed authentication signals",
   certs: "Certificates expiring within 30 days", ratelimit: "No rate limiting rules are configured", dmarc: "DMARC policy does not enforce", spf: "SPF uses softfail",
-  leaked: "Leaked Credential Check is not enabled", scripts: "Page Shield flagged suspicious scripts", zombie: "Zombie API endpoints are present",
+  leaked: "Leaked Credential Check is not enabled", scripts: "Page Shield flagged suspicious scripts", zombie: "API endpoints are labeled zombie by Cloudflare",
   dnsproxy: "Fewer than 60% of DNS records are proxied", tls13: "TLS 1.3 is not enabled", https: "Always HTTPS is not enforced", upload: "Malicious upload scanning is not enabled",
   bots: "Automated traffic is above 30% of requests", casb: "Critical or high CASB findings exist", tunnels: "Tunnels are degraded, down or inactive",
   offline: "Many enrolled WARP devices are offline", neverlogged: "Licensed seats have never logged in", dlp: "DLP matches were recorded",
@@ -109,7 +110,9 @@ function changeFacts(current: Snapshot, comparison: Comparison): Fact[] {
   }
   const prevRisks = new Set(prev.risks), nowRisks = new Set(current.risks);
   for (const code of nowRisks) if (!prevRisks.has(code)) facts.push({ id: `ch-new-${code}`, severity: "high", text: `New since the previous report: ${RISK_LABELS[code] ?? code}.` });
-  for (const code of prevRisks) if (!nowRisks.has(code)) facts.push({ id: `ch-gone-${code}`, severity: "info", text: `No longer present since the previous report: ${RISK_LABELS[code] ?? code}.` });
+  // The old DNS ratio finding was retired because many records cannot be proxied;
+  // its absence is not evidence that a previous exposure was resolved.
+  for (const code of prevRisks) if (code !== "dnsproxy" && !nowRisks.has(code)) facts.push({ id: `ch-gone-${code}`, severity: "info", text: `No longer present since the previous report: ${RISK_LABELS[code] ?? code}.` });
   if (!facts.length) facts.push({ id: "ch-none", text: `Compared with ${date}, no tracked figure moved by 10% or more and no risk appeared or cleared.` });
   else facts.unshift({ id: "ch-ref", text: `Compared with ${date} (same ${current.days}-day length).` });
   return facts;
@@ -194,8 +197,10 @@ function threatInsight(ap: Record<string, unknown>, totalReqs: number): Fact[] {
   const ai = ap.aiCrawlerSummary as { totalRequests: number; pctOfTotal: number; uniqueBots: number; topBot: string | null; allowedRequests: number; blockedRequests: number; paymentRequiredRequests: number; otherErrorRequests: number; categoryBreakdown?: { category: string; requests: number }[] } | undefined;
   if (ai && ai.totalRequests > 0) {
     const cats = (ai.categoryBreakdown ?? []).slice(0, 3).map(c => `${clean(c.category, 30)} (${fmt(num(c.requests))})`).join(", ");
-    facts.push({ id: "in-ai", tag: "AI crawlers", severity: ai.pctOfTotal > 5 && ai.blockedRequests < ai.allowedRequests ? "medium" : "info",
-      text: `${ai.uniqueBots} generative AI crawlers made ${fmt(ai.totalRequests)} requests (${ai.pctOfTotal}% of traffic)${ai.topBot ? `, led by ${clean(ai.topBot, 40)}` : ""}${cats ? `; by type: ${cats}` : ""}. Of these, ${fmt(ai.allowedRequests)} received a successful response, ${fmt(ai.blockedRequests)} were blocked with a 403${ai.paymentRequiredRequests ? `, ${fmt(ai.paymentRequiredRequests)} were asked to pay with a 402` : ""} and ${fmt(ai.otherErrorRequests)} ended in another error.` });
+    const aiPct = totalReqs > 0 ? (ai.totalRequests / totalReqs) * 100 : num(ai.pctOfTotal);
+    const shareText = totalReqs > 0 || num(ai.pctOfTotal) > 0 ? ` (${formatAiCrawlerShare(aiPct)} of traffic)` : "";
+    facts.push({ id: "in-ai", tag: "AI crawlers", severity: aiPct > 5 && ai.blockedRequests < ai.allowedRequests ? "medium" : "info",
+      text: `${ai.uniqueBots} generative AI ${plural(ai.uniqueBots, "crawler")} made ${fmt(ai.totalRequests)} requests${shareText}${ai.topBot ? `, led by ${clean(ai.topBot, 40)}` : ""}${cats ? `; by type: ${cats}` : ""}. Of these, ${fmt(ai.allowedRequests)} received a successful response, ${fmt(ai.blockedRequests)} were blocked with a 403${ai.paymentRequiredRequests ? `, ${fmt(ai.paymentRequiredRequests)} were asked to pay with a 402` : ""} and ${fmt(ai.otherErrorRequests)} ended in another error.` });
   }
 
   // WAF attack score: ML classification of ALL traffic, separate from rule-based events.
@@ -226,16 +231,17 @@ function threatInsight(ap: Record<string, unknown>, totalReqs: number): Fact[] {
   if (rules.length) facts.push({ id: "in-rules", tag: "WAF rules", severity: "info",
     text: `The most active rules were ${rules.map(r => `"${clean(r.description, 70)}" (${fmt(num(r.totalHits))} hits, ${Math.round(num(r.blockRate))}% blocked)`).join("; ")}.` });
 
-  // Sources: where the unwanted traffic came from.
+  // Sources: where the security events came from (non-allow firewall events, not just blocks).
   const asns = arr<{ asnName: string; count: number }>(ap.topThreatAsns).slice(0, 3);
   if (asns.length) facts.push({ id: "in-asns", tag: "Sources", severity: "info",
-    text: `The networks behind the most blocked or challenged requests were ${asns.map(a => `${clean(a.asnName, 40)} (${fmt(num(a.count))})`).join(", ")}. A network appearing here does not mean the whole network is malicious.` });
+    text: `The networks behind the most non-allow security events were ${asns.map(a => `${clean(a.asnName, 40)} (${fmt(num(a.count))})`).join(", ")}. A network appearing here does not mean the whole network is malicious.` });
 
   // Outcome mix: how the edge dealt with the unwanted traffic.
   const svc = arr<{ action: string; count: number }>(ap.securityEventsByService);
   const outcomeTotal = svc.reduce((t, e) => t + num(e.count), 0);
-  const act = (name: string) => svc.filter(e => e.action === name).reduce((t, e) => t + num(e.count), 0);
-  const blocked = act("block"), challenged = act("managed_challenge") + act("challenge") + act("js_challenge");
+  const actKey = (name: string) => name.replace(/[-_]/g, "").toLowerCase();
+  const act = (...names: string[]) => svc.filter(e => names.includes(actKey(e.action ?? ""))).reduce((t, e) => t + num(e.count), 0);
+  const blocked = act("block"), challenged = act("managedchallenge", "challenge", "jschallenge", "legacychallenge", "interactivechallenge");
   if (outcomeTotal > 0 && blocked + challenged > 0) facts.push({ id: "in-outcomes", tag: "Edge actions", severity: "info",
     text: `Of ${fmt(outcomeTotal)} security events, ${fmt(blocked)} were blocks and ${fmt(challenged)} were challenges; the remainder were logged, skipped or other actions.` });
 
@@ -304,7 +310,7 @@ function trendTopics(ap: Record<string, unknown>, insight: Fact[], general: Fact
   for (const p of arr<{ path: string; count: number }>(ap.wafTopPaths)) paths.set(p.path, (paths.get(p.path) ?? 0) + num(p.count));
   const topPaths = [...paths.entries()].sort((x, y) => y[1] - x[1]).slice(0, 4);
   const targetFacts: Fact[] = [];
-  if (topPaths.length) targetFacts.push({ id: "in-targets", tag: "Targets", severity: "info", text: `The paths with the most blocked, challenged or logged requests were ${topPaths.map(([path, n]) => `${cleanText(path, 60)} (${fmt(n)})`).join(", ")}.` });
+  if (topPaths.length) targetFacts.push({ id: "in-targets", tag: "Targets", severity: "info", text: `The paths with the most non-allow security events were ${topPaths.map(([path, n]) => `${cleanText(path, 60)} (${fmt(n)})`).join(", ")}.` });
   targetFacts.push(...general.filter(f => f.id === "t-classes"));
   add("targets", "What was targeted",
     "These are the URL paths where Cloudflare's security rules acted most. Busy booking, search and login paths often rank high because they are both valuable to attackers and heavily used by real customers, so a high count shows where rules are working, not that the path is unsafe. Attack categories are partly inferred from rule names, so treat them as a guide.",
@@ -332,13 +338,20 @@ function trendTopics(ap: Record<string, unknown>, insight: Fact[], general: Fact
 
 export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: FactPack; snapshot: Snapshot } {
   const ap = a as AppSecData & Record<string, unknown>;
-  const s = a.summary;
+  const s = a.summary as AppSecData["summary"] & { totalThreatsChallenged?: number; uniqueVisitors?: number };
   const meta = a.meta;
   const totalReqs = num(s.totalRequests);
+  const errorsMap = (ap.errors as Record<string, string> | undefined) ?? {};
   const certs = arr<{ daysUntilExpiry: number }>(ap.certificates);
   const expiring = certs.filter(c => c.daysUntilExpiry >= 0 && c.daysUntilExpiry < 30).length;
-  const dns = ap.dnsRecordSummary as { totalRecords: number; proxiedCount: number } | undefined;
-  const dnsProxiedPct = dns ? pct(dns.proxiedCount, dns.totalRecords) : 100;
+  const dns = !errorsMap.dnsRecordSummary
+    ? (ap.dnsRecordSummary as { totalRecords?: number; proxiedCount?: number; scannedRecords?: number; partial?: boolean } | undefined)
+    : undefined;
+  const dnsTotal = num(dns?.totalRecords);
+  const dnsScanned = typeof dns?.scannedRecords === "number" && Number.isFinite(dns.scannedRecords) ? dns.scannedRecords : dnsTotal;
+  const dnsPartial = Boolean(dns?.partial) || (dnsTotal > 0 && dnsScanned > 0 && dnsScanned < dnsTotal);
+  const dnsComplete = Boolean(dns && dnsTotal > 0 && !dnsPartial);
+  const dnsProxiedPct = dnsComplete ? pct(num(dns?.proxiedCount), dnsTotal) : undefined;
   const email = ap.emailSecurity as { grade?: string; dmarcPolicy?: string; spfPolicy?: string } | null | undefined;
   const takeover = num((ap.accountTakeover as { totalRequests?: number } | undefined)?.totalRequests);
   const leaked = (ap.leakedCredentialCheck as { enabled?: boolean } | undefined)?.enabled === true;
@@ -347,7 +360,9 @@ export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: 
   const tls13 = ap.tls13Enabled as boolean | undefined, alwaysHttps = ap.alwaysHttps as boolean | undefined;
   const risky = arr<{ labels: string[] }>(ap.apiRiskyEndpoints).filter(e => e.labels.some(l => l.startsWith("cf-risk-bola"))).length;
   const riskLabels = arr<{ label: string; operationCount: number }>(ap.apiRiskLabels);
-  const noAuth = num(riskLabels.find(r => r.label === "cf-risk-missing-auth")?.operationCount) + num(riskLabels.find(r => r.label === "cf-risk-mixed-auth")?.operationCount);
+  const missingAuthCount = num(riskLabels.find(r => r.label === "cf-risk-missing-auth")?.operationCount);
+  const mixedAuthCount = num(riskLabels.find(r => r.label === "cf-risk-mixed-auth")?.operationCount);
+  const noAuth = missingAuthCount + mixedAuthCount;
   const zombies = zombieCount(ap);
   const flagged = arr<{ js_integrity_score?: number; malware_score?: number }>(ap.pageShieldScripts).filter(x => (x.js_integrity_score ?? 100) < 30 || (x.malware_score ?? 100) < 30).length;
   // "WAF rules" means two different things in the dashboard, so they are counted separately:
@@ -357,25 +372,51 @@ export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: 
   const MANAGED_WAF_PHASES = new Set(["http_request_firewall_managed", "http_response_firewall_managed"]);
   const managedWafRulesets = arr<{ name?: string; phase?: string }>(ap.wafManagedRules)
     .filter(r => MANAGED_WAF_PHASES.has(r.phase ?? "") && r.name !== "default" && !/^entrypoint/i.test(r.name ?? "")).length;
-  const customRulesKnown = !(ap.errors as Record<string, string> | undefined)?.customWafRules;
+  const customRulesKnown = !errorsMap.customWafRules;
+  const legacyRateLimitsKnown = !errorsMap.rateLimitRules;
+  const rateLimitsComplete = customRulesKnown && legacyRateLimitsKnown;
   const customWafEnabled = arr<{ phase?: string; enabled: boolean }>(ap.customWafRules)
     .filter(r => r.phase === "http_request_firewall_custom" && r.enabled).length;
-  const rl = rateLimitCoverage({ legacy: arr<{ enabled: boolean }>(ap.rateLimitRules), rules: arr<{ phase?: string; enabled: boolean; action?: string }>(ap.customWafRules) });
+  const rl = rateLimitCoverage({ legacy: legacyRateLimitsKnown ? arr<{ enabled: boolean }>(ap.rateLimitRules) : [], rules: customRulesKnown ? arr<{ phase?: string; enabled: boolean; action?: string }>(ap.customWafRules) : [] });
   const rateRules = rl.active;
   const botPct = num(s.botTrafficPct);
   const recs = arr<{ priority: "high" | "medium" | "low"; title: string; benefit: string }>(ap.recommendations);
-  const unavailable = Object.keys((ap.errors as Record<string, string> | undefined) ?? {}).length;
+  const unavailable = Object.keys(errorsMap).length;
   const ddos = arr<{ mitigated: number }>(ap.ddosTimeSeries).reduce((t, d) => t + num(d.mitigated), 0);
+  // Firewall action counts: separate blocks from challenges, and never divide
+  // firewall event counts by total HTTP requests (one request can emit multiple
+  // events, and the datasets have different sampling/scope).
+  const wafSeries = arr<{ date: string; block: number; challenge: number; managed_challenge: number }>(ap.wafTimeSeries);
+  const hasExplicitChallenged = typeof s.totalThreatsChallenged === "number" && Number.isFinite(s.totalThreatsChallenged);
+  const wafBlockedEvents = hasExplicitChallenged
+    ? num(s.totalThreatsBlocked)
+    : (wafSeries.length > 0 ? wafSeries.reduce((t, d) => t + num(d.block), 0) : num(s.totalThreatsBlocked));
+  const wafChallengedEvents = hasExplicitChallenged
+    ? num(s.totalThreatsChallenged)
+    : wafSeries.reduce((t, d) => t + num(d.challenge) + num(d.managed_challenge), 0);
+  const firewallUnavailable = Boolean(errorsMap.wafSeries) || (!hasExplicitChallenged && wafSeries.length === 0);
 
   const posture: Fact[] = [
-    { id: "p-traffic", text: `${cleanText(meta.zoneName)} handled ${fmt(totalReqs)} requests and ${fmtBytes(num(s.totalBandwidthBytes))} of traffic through Cloudflare during the period, from ${fmt(num(s.uniqueVisitors))} unique visitors.` },
-    { id: "p-blocked", text: `Cloudflare blocked or mitigated ${fmt(num(s.totalThreatsBlocked))} threats, which is ${pct(num(s.totalThreatsBlocked), totalReqs)}% of requests.` },
-    { id: "p-rules", text: customRulesKnown
-        ? `${managedWafRulesets} managed WAF ${plural(managedWafRulesets, "ruleset")} ${plural(managedWafRulesets, "is", "are")} deployed, with ${customWafEnabled} custom WAF ${plural(customWafEnabled, "rule")} enabled and ${rl.active} rate limiting ${plural(rl.active, "rule")} enabled${rl.active > 0 ? ` (${rl.enforcing} block or challenge${rl.logOnly ? `, ${rl.logOnly} only log` : ""})` : ""}.`
-        : `${managedWafRulesets} managed WAF ${plural(managedWafRulesets, "ruleset")} ${plural(managedWafRulesets, "is", "are")} deployed. Custom WAF and rate limiting rules could not be read for this report.` },
+    { id: "p-traffic", text: `${cleanText(meta.zoneName)} handled ${fmt(totalReqs)} requests and ${fmtBytes(num(s.totalBandwidthBytes))} of traffic through Cloudflare during the period.` },
+    ...(firewallUnavailable ? [] : [{
+      id: "p-blocked",
+      text: `Cloudflare recorded ${fmt(wafBlockedEvents)} blocked firewall ${plural(wafBlockedEvents, "event")} and ${fmt(wafChallengedEvents)} challenged firewall ${plural(wafChallengedEvents, "event")}.`,
+    }]),
+    { id: "p-rules", text: rateLimitsComplete
+        ? `${managedWafRulesets} managed WAF ${plural(managedWafRulesets, "ruleset")} ${plural(managedWafRulesets, "is", "are")} listed, with ${customWafEnabled} custom WAF ${plural(customWafEnabled, "rule")} enabled and ${rl.active} rate limiting ${plural(rl.active, "rule")} enabled${rl.active > 0 ? ` (${rl.enforcing} block or challenge${rl.logOnly ? `, ${rl.logOnly} only log` : ""})` : ""}.`
+        : customRulesKnown
+          ? `${managedWafRulesets} managed WAF ${plural(managedWafRulesets, "ruleset")} ${plural(managedWafRulesets, "is", "are")} listed, with ${customWafEnabled} custom WAF ${plural(customWafEnabled, "rule")} enabled. Legacy rate limiting rules could not be read for this report, so total rate limiting coverage is incomplete.`
+          : `${managedWafRulesets} managed WAF ${plural(managedWafRulesets, "ruleset")} ${plural(managedWafRulesets, "is", "are")} listed. Custom WAF and rate limiting rules could not be read for this report.` },
   ];
-  if (dns && dns.totalRecords > 0) posture.push({ id: "p-dns", text: `${dns.proxiedCount} of ${dns.totalRecords} DNS records are proxied through Cloudflare (${dnsProxiedPct}%).` });
-  if (certs.length) posture.push({ id: "p-certs", text: `${certs.length} ${plural(certs.length, "certificate")} ${plural(certs.length, "is", "are")} managed and ${expiring} expire within 30 days.` });
+  if (dns && dnsTotal > 0) {
+    posture.push({
+      id: "p-dns",
+      text: dnsPartial
+        ? `${num(dns.proxiedCount)} of ${dnsScanned} inspected DNS records are proxied through Cloudflare (partial scan of ${dnsTotal} total records).`
+        : `${num(dns.proxiedCount)} of ${dnsTotal} DNS records are proxied through Cloudflare (${dnsProxiedPct}%).`,
+    });
+  }
+  if (certs.length) posture.push({ id: "p-certs", text: `${certs.length} ${plural(certs.length, "certificate")} ${plural(certs.length, "is", "are")} managed and ${expiring} ${expiring === 1 ? "expires" : "expire"} within 30 days.` });
   if (tls13 !== undefined || alwaysHttps !== undefined) posture.push({ id: "p-tls", text: `TLS 1.3 is ${tls13 ? "enabled" : "not enabled"} and Always HTTPS is ${alwaysHttps ? "enforced" : "not enforced"}.` });
   posture.push({ id: "p-features", text: `Leaked Credential Check is ${leaked ? "enabled" : "not enabled"}, AI Security for Apps is ${aiSec ? "enabled" : "not enabled"}, and malicious upload scanning is ${scanning ? "enabled" : "not enabled"}.` });
   const cacheMix = arr<{ status: string; requests: number; pct: number }>(ap.cacheStatusBreakdown);
@@ -386,19 +427,44 @@ export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: 
   const zs = (ap.zoneSettings ?? {}) as Record<string, unknown>;
   const minTls = typeof zs.min_tls_version === "string" ? zs.min_tls_version : undefined;
   if (minTls) posture.push({ id: "p-mintls", text: `The minimum TLS version accepted is ${cleanText(minTls, 6)}.` });
+  const pqcUnavailable = Boolean((ap.errors as Record<string, string> | undefined)?.tlsKeyExchange) || ap.pqcStatus === "unavailable";
+  const pqcRows = arr<{ group: string; requests: number }>(ap.tlsKeyExchangeBreakdown);
+  const pqc = summarizeVisitorPqc(pqcRows, { unavailable: pqcUnavailable });
+  if (pqc.status === "unavailable") {
+    posture.push({ id: "p-pqc", text: "Visitor-to-Cloudflare post-quantum key exchange telemetry was unavailable for this period. Origin PQC and post-quantum certificate authentication are not measured in this report." });
+  } else if (pqc.status === "no-applicable-requests" && pqc.totalRequests > 0) {
+    posture.push({ id: "p-pqc", text: "No visitor requests recorded a known TLS key exchange group in this period, so visitor-to-Cloudflare PQC key exchange share could not be measured. Origin PQC and post-quantum certificate authentication are not measured in this report." });
+  } else if (pqc.status === "measured" && pqc.adoptionPct !== null) {
+    const kyberNote = pqc.legacyKyberPct && pqc.legacyKyberPct > 0
+      ? ` (${pqc.mlkemPct}% ML-KEM, ${pqc.legacyKyberPct}% obsolete Kyber draft)`
+      : "";
+    const unknownNote = pqc.unknownGroupPct && pqc.unknownGroupPct > 0
+      ? ` ${pqc.unknownGroupPct}% of observed requests had no recorded key exchange group.`
+      : "";
+    posture.push({ id: "p-pqc", text: `Among visitor requests with a known key exchange group, ${pqc.adoptionPct}% used hybrid post-quantum key exchange${kyberNote}.${unknownNote} This measures visitor-to-Cloudflare key agreement only; origin PQC and post-quantum certificate authentication are not measured.` });
+  }
   if (email?.grade) posture.push({ id: "p-email", text: `The email security grade for the domain is ${cleanText(email.grade, 3)}.` });
 
   const risks: Risk[] = [];
   if (takeover > 0) risks.push({ code: "ato", severity: "critical", text: `${fmt(takeover)} account-takeover signals were detected on login endpoints.` });
   if (risky > 0) risks.push({ code: "bola", severity: "critical", text: `${risky} API ${plural(risky, "endpoint")} ${plural(risky, "is", "are")} flagged for Broken Object Level Authorization risk.` });
-  if (noAuth > 0) risks.push({ code: "noauth", severity: "high", text: `${noAuth} API ${plural(noAuth, "endpoint")} ${plural(noAuth, "has", "have")} missing or inconsistent authentication on successful requests.` });
-  if (expiring > 0) risks.push({ code: "certs", severity: "high", text: `${expiring} ${plural(expiring, "certificate")} will expire within 30 days.` });
+  if (noAuth > 0) {
+    const authParts = [
+      missingAuthCount > 0 ? `${missingAuthCount} labeled missing-auth` : "",
+      mixedAuthCount > 0 ? `${mixedAuthCount} labeled mixed-auth` : "",
+    ].filter(Boolean).join(" and ");
+    risks.push({ code: "noauth", severity: "medium", text: `Cloudflare API Shield flagged authentication signals (${authParts}). These signals depend on configured session identifiers and may include intentionally public endpoints.` });
+  }
+  if (expiring > 0) risks.push({ code: "certs", severity: "high", text: `${expiring} ${plural(expiring, "certificate")} ${expiring === 1 ? "expires" : "expire"} within 30 days. This report does not confirm whether a replacement or automatic renewal is in place.` });
   if (flagged > 0) risks.push({ code: "scripts", severity: "high", text: `Page Shield flagged ${flagged} suspicious ${plural(flagged, "script")}.` });
-  if (customRulesKnown && rl.total === 0) risks.push({ code: "ratelimit", severity: "medium", text: "No rate limiting rules are configured, so login and API endpoints have no request-rate protection." });
+  if (rateLimitsComplete && rl.total === 0) risks.push({ code: "ratelimit", severity: "medium", text: "No rate limiting rules are configured, so login and API endpoints have no request-rate protection." });
   if (email && (email.dmarcPolicy === "none" || email.dmarcPolicy === "")) risks.push({ code: "dmarc", severity: "medium", text: "The DMARC policy is set to none, which does not stop email spoofing of the domain." });
   if (!leaked) risks.push({ code: "leaked", severity: "medium", text: "Leaked Credential Check is not enabled, so logins using breached passwords are not flagged." });
-  if (zombies > 0) risks.push({ code: "zombie", severity: "medium", text: `${zombies} zombie API ${plural(zombies, "endpoint")} with no recent traffic ${plural(zombies, "remains", "remain")} exposed.` });
-  if (dns && dns.totalRecords > 0 && dnsProxiedPct < 60) risks.push({ code: "dnsproxy", severity: "medium", text: `Only ${dnsProxiedPct}% of DNS records are proxied, which leaves the rest exposed directly.` });
+  if (zombies > 0) risks.push({ code: "zombie", severity: "medium", text: ap.apiZombieCountIsAuthoritative === false
+    ? `A heuristic flagged ${zombies} possible zombie API ${plural(zombies, "endpoint")} in a sample; this may include active endpoints. Confirm labels and usage with the owning team.`
+    : `Cloudflare labeled ${zombies} zombie API ${plural(zombies, "endpoint")}; confirm with the owning team whether each is unused or serves rare traffic.` });
+  // A low share of all DNS records is not evidence of exposure: MX, TXT and
+  // other record types are not proxyable. Do not infer a risk from this ratio.
   if (minTls && minTls !== "1.2" && minTls !== "1.3") risks.push({ code: "mintls", severity: "high", text: `The minimum TLS version is ${cleanText(minTls, 6)}, which accepts old protocol versions that are deprecated.` });
   if (tls13 === false) risks.push({ code: "tls13", severity: "low", text: "TLS 1.3 is not enabled." });
   if (alwaysHttps === false) risks.push({ code: "https", severity: "medium", text: "Always HTTPS is not enforced, so plain HTTP connections are possible." });
@@ -411,10 +477,15 @@ export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: 
   const bySource = new Map<string, number>();
   for (const e of arr<{ source: string; count: number }>(ap.securityEventsByService)) if (e.source && !["dlp", "sanitycheck", "unknown"].includes(e.source)) bySource.set(e.source, (bySource.get(e.source) ?? 0) + num(e.count));
   const services = [...bySource.entries()].sort((x, y) => y[1] - x[1]).slice(0, 3);
-  const countries = arr<{ countryName: string; count: number }>(ap.wafTopCountries).slice(0, 3);
+  const byCountry = new Map<string, number>();
+  for (const c of arr<{ countryName?: string; country?: string; count: number }>(ap.wafTopCountries)) {
+    const name = c.countryName || c.country || "Unknown";
+    byCountry.set(name, (byCountry.get(name) ?? 0) + num(c.count));
+  }
+  const countries = [...byCountry.entries()].sort((x, y) => y[1] - x[1]).slice(0, 3).map(([countryName, count]) => ({ countryName, count }));
   // A daily series is only a "peak day" comparison when the report spans more than one local day. A one-day
   // report in a non-UTC zone still has two UTC dates in its series, and comparing those halves is meaningless.
-  const dayBuckets = arr<{ date: string; block: number; challenge: number; managed_challenge: number }>(ap.wafTimeSeries).map(d => ({ date: d.date, n: num(d.block) + num(d.challenge) + num(d.managed_challenge) }));
+  const dayBuckets = wafSeries.map(d => ({ date: d.date, n: num(d.block) + num(d.challenge) + num(d.managed_challenge) }));
   const days = num(meta.days) > 1 ? dayBuckets : [];
   const peak = days.reduce<{ date: string; n: number } | null>((best, d) => !best || d.n > best.n ? d : best, null);
   const scored = arr<{ scoreClass: string; count: number }>(ap.wafScoreAllTraffic).filter(r => r.scoreClass === "attack").reduce((t, r) => t + num(r.count), 0);
@@ -423,10 +494,10 @@ export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: 
   const trends: Fact[] = [];
   if (topRule) trends.push({ id: "t-rule", tag: "WAF rules", text: `The most active WAF rule was "${cleanText(topRule.ruleName ?? topRule.description ?? topRule.ruleId)}" with ${fmt(num(topRule.count))} events, action ${cleanText(topRule.action, 24)}.` });
   if (classes.length) trends.push({ id: "t-classes", tag: "Attack types", text: `Top attack categories: ${classes.map(c => `${cleanText(c.category, 40)} (${fmt(num(c.count))})`).join(", ")}.` });
-  if (ddos > 0) trends.push({ id: "t-ddos", tag: "DDoS", text: `${fmt(ddos)} layer 7 DDoS requests were mitigated${vectors[0] ? `, led by ${cleanText(vectors[0].vector, 50)} (${fmt(num(vectors[0].count))})` : ""}.` });
+  if (ddos > 0) trends.push({ id: "t-ddos", tag: "DDoS", text: `${fmt(ddos)} layer 7 DDoS mitigation ${plural(ddos, "event")} ${ddos === 1 ? "was" : "were"} recorded${vectors[0] ? `, led by ${cleanText(vectors[0].vector, 50)} (${fmt(num(vectors[0].count))})` : ""}.` });
   if (services.length) trends.push({ id: "t-services", tag: "Security events", text: `Security events by service: ${services.map(([k, v]) => `${cleanText(k, 40)} (${fmt(v)})`).join(", ")}.` });
-  if (countries.length) trends.push({ id: "t-countries", tag: "Countries", text: `Most blocked traffic originated from ${countries.map(c => `${cleanText(c.countryName, 40)} (${fmt(num(c.count))})`).join(", ")}.` });
-  if (peak && peak.n > 0 && days.length > 1) trends.push({ id: "t-peak", tag: "Peak day", text: `The busiest day for blocked or challenged requests was ${peak.date} with ${fmt(peak.n)} events.` });
+  if (countries.length) trends.push({ id: "t-countries", tag: "Countries", text: `The most non-allow security events originated from ${countries.map(c => `${cleanText(c.countryName, 40)} (${fmt(num(c.count))})`).join(", ")}.` });
+  if (peak && peak.n > 0 && days.length > 1) trends.push({ id: "t-peak", tag: "Peak day", text: `The busiest day for blocked or challenged events was ${peak.date} with ${fmt(peak.n)} events.` });
   // The AI-crawler and ML-score headlines now live in the insight facts below, with full context.
   void crawler; void scored;
   // Bot, AI crawler and WAF score insight leads, then the general attack facts.
@@ -435,7 +506,24 @@ export function appsecFactPack(a: AppSecData, comparison?: Comparison): { pack: 
   trends.unshift(...insightFacts);
   const topics = trendTopics(ap, insightFacts, generalFacts, totalReqs);
 
-  const metrics = { totalRequests: totalReqs, threatsBlocked: num(s.totalThreatsBlocked), ddosMitigated: ddos, botTrafficPct: Math.round(botPct), cacheHitRatePct: Math.round(num(s.cacheHitRatePct)), accountTakeover: takeover, aiCrawlerRequests: num(crawler?.totalRequests), wafAttackRated: arr<{ scoreClass: string; count: number }>(ap.wafScoreAllTraffic).filter(r => r.scoreClass === "attack" || r.scoreClass === "likely_attack").reduce((t, r) => t + num(r.count), 0), dnsProxiedPct, expiringCerts: expiring, zombieApis: zombies, riskyApis: risky, highRecommendations: recs.filter(r => r.priority === "high").length };
+  // Store separated block/challenge firewall event keys (not legacy combined
+  // `threatsBlocked`) so new reports are never compared against older
+  // snapshots that summed blocks + challenges + DDoS.
+  const metrics: Record<string, number> = {
+    totalRequests: totalReqs,
+    ...(firewallUnavailable ? {} : { wafBlockedEvents, wafChallengedEvents }),
+    ddosMitigationEvents: ddos,
+    botTrafficPct: Math.round(botPct),
+    cacheHitRatePct: Math.round(num(s.cacheHitRatePct)),
+    accountTakeover: takeover,
+    aiCrawlerRequests: num(crawler?.totalRequests),
+    wafAttackRated: arr<{ scoreClass: string; count: number }>(ap.wafScoreAllTraffic).filter(r => r.scoreClass === "attack" || r.scoreClass === "likely_attack").reduce((t, r) => t + num(r.count), 0),
+    ...(dnsProxiedPct !== undefined ? { dnsProxiedPct } : {}),
+    expiringCerts: expiring,
+    zombieApis: zombies,
+    riskyApis: risky,
+    highRecommendations: recs.filter(r => r.priority === "high").length,
+  };
   return finish("appsec", meta.zoneName, `${meta.periodLabel} (${meta.since} to ${meta.until})`, {
     posture: section("posture", TITLES.posture, posture, "No posture data was available."),
     risks: section("risks", TITLES.risks, riskFacts(risks, unavailable, "risks"), "No risk data was available."),
